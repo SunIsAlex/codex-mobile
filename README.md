@@ -17,7 +17,9 @@ Termux / Host · codex app-server (codex-cli 0.156+ / 0.177.4+)
 
 ## Features
 
-- **Direct Official Protocol**: Speaks native `codex app-server` JSON-RPC 2.0 over WebSocket (`initialize` → `initialized`, `thread/*`, `turn/*`, `model/list`, `skills/list`, `account/read`, `account/rateLimits/read`, `fs/*`, `fuzzyFileSearch`, `command/exec*`).
+- **Dual Mode — Agent + Lean Direct Chat**:
+  - **Agent Mode**: Speaks native `codex app-server` JSON-RPC 2.0 over WebSocket (`initialize` → `initialized`, `thread/*`, `turn/*`, `model/list`, `skills/list`, `account/read`, `account/rateLimits/read`, `fs/*`, `fuzzyFileSearch`, `command/exec*`).
+  - **Direct Chat Mode (Low-Token API)**: Independent streaming client for OpenAI's `POST /v1/responses` SSE API — works even when Termux & `codex app-server` are completely stopped, with ~20-token baseline overhead (no agent prompts or tool schemas), local JSON + image persistence, per-turn token breakdown (`input / cached / output / reasoning`), Keystore AES-GCM API key storage, and full Markdown/LaTeX/SVG/HTML rendering.
 - **Live Streaming Chat & Reasoning**: Real-time token streaming with Markdown + KaTeX LaTeX math (`RichText`), collapsible reasoning blocks, command execution cards, file change cards, MCP/WebSearch/sub-agent cards, turn plan banner, and Steer / Interrupt / Fork / Rename / Compact / Archive actions.
 - **In-App SVG, HTML, Image & File Previews**:
   - Automatically renders Markdown image embeds (`![alt](./chart.svg)`, PNG/JPG/WebP/GIF) and fenced `svg` / `html` code blocks inline with **Preview / Code** toggle and **Expand** fullscreen viewer.

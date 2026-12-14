@@ -35,6 +35,7 @@ class MainActivity : ComponentActivity() {
             CodexTheme {
                 CodexNavHost(
                     repo = repository,
+                    directRepo = directRepository,
                     initialRoute = initialRoute.value,
                     onRouteConsumed = { initialRoute.value = null },
                 )

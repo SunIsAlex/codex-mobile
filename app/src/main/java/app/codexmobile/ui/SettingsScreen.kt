@@ -23,17 +23,22 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -54,17 +59,97 @@ import app.codexmobile.R
 import app.codexmobile.data.CodexRepository
 import app.codexmobile.data.CodexSettings
 import app.codexmobile.data.ConnectionStatus
+import app.codexmobile.data.DirectChatRepository
 import app.codexmobile.data.ModelInfo
 import app.codexmobile.data.ServerLauncher
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import java.net.URI
 import kotlin.math.roundToInt
 
 @Composable
-fun SettingsScreen(repo: CodexRepository, onBack: () -> Unit) {
+fun SettingsScreen(
+    repo: CodexRepository,
+    directRepo: DirectChatRepository,
+    onBack: () -> Unit,
+) {
     val state by repo.state.collectAsStateWithLifecycle()
+    val directState by directRepo.state.collectAsStateWithLifecycle()
     val settings = repo.settings
     val context = LocalContext.current
     val configuration = LocalConfiguration.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val scope = rememberCoroutineScope()
+
+    var directApiKey by remember { mutableStateOf(settings.directApiKey) }
+    var showDirectKey by remember { mutableStateOf(false) }
+    var directBaseUrl by remember { mutableStateOf(settings.directBaseUrl) }
+    var directDefaultModel by remember { mutableStateOf(settings.directDefaultModel) }
+    var directReasoningEffort by remember { mutableStateOf(settings.directReasoningEffort.ifBlank { "low" }) }
+    var directReasoningSummary by remember { mutableStateOf(settings.directReasoningSummary) }
+    var directSystemPrompt by remember { mutableStateOf(settings.directSystemPrompt) }
+    var directSavedFeedback by remember { mutableStateOf(false) }
+    var directTestFeedback by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
+    var showDirectModelPicker by remember { mutableStateOf(false) }
+    var showClearDirectChatsDialog by remember { mutableStateOf(false) }
+    var pendingHostChange by remember { mutableStateOf<Triple<String, String, Boolean>?>(null) }
+
+    LaunchedEffect(directSavedFeedback) {
+        if (directSavedFeedback) {
+            delay(1800)
+            directSavedFeedback = false
+        }
+    }
+
+    fun cleanDirectBaseUrl(): String =
+        directBaseUrl.trim().trimEnd('/').ifBlank { CodexSettings.DEFAULT_DIRECT_BASE_URL }
+
+    fun extractHost(url: String): String =
+        runCatching { URI(url).host?.lowercase().orEmpty() }.getOrDefault("")
+
+    fun runFetchModels(baseUrl: String, apiKey: String) {
+        directTestFeedback = null
+        scope.launch {
+            directRepo.fetchModels(baseUrl, apiKey)
+                .onSuccess { loaded ->
+                    directTestFeedback = true to "Loaded ${loaded.size} models"
+                }
+                .onFailure { err ->
+                    directTestFeedback = false to (err.message ?: "Failed to fetch models")
+                }
+        }
+    }
+
+    fun applyDirectCredentials(clearKey: Boolean, fetchAfter: Boolean) {
+        val cleanUrl = cleanDirectBaseUrl()
+        directBaseUrl = cleanUrl
+        settings.directBaseUrl = cleanUrl
+        if (clearKey) {
+            directApiKey = ""
+            settings.directApiKey = ""
+            directTestFeedback = null
+        } else {
+            val cleanKey = directApiKey.trim()
+            directApiKey = cleanKey
+            settings.directApiKey = cleanKey
+        }
+        directSavedFeedback = true
+        if (fetchAfter && settings.directApiKey.isNotBlank()) {
+            runFetchModels(cleanUrl, settings.directApiKey)
+        }
+    }
+
+    fun saveOrConfirmHostChange(fetchAfter: Boolean) {
+        val cleanUrl = cleanDirectBaseUrl()
+        val oldHost = settings.directHost()
+        val newHost = extractHost(cleanUrl)
+        val hasSavedKey = settings.directApiKey.isNotBlank()
+        if (oldHost.isNotBlank() && newHost.isNotBlank() && newHost != oldHost && hasSavedKey) {
+            pendingHostChange = Triple(cleanUrl, newHost, fetchAfter)
+        } else {
+            applyDirectCredentials(clearKey = false, fetchAfter = fetchAfter)
+        }
+    }
 
     var pairInput by remember { mutableStateOf("") }
     var pairError by remember { mutableStateOf<String?>(null) }
@@ -152,6 +237,164 @@ fun SettingsScreen(repo: CodexRepository, onBack: () -> Unit) {
                 onConnect = { repo.connectAsync(forceReconnect = true) },
                 onDisconnect = { repo.disconnect() },
             )
+
+            Section("Direct Chat (Low-Token API)") {
+                Field(
+                    label = "OpenAI API key",
+                    value = directApiKey,
+                    onValueChange = {
+                        directApiKey = it
+                        directTestFeedback = null
+                    },
+                    placeholder = "sk-...",
+                    secret = !showDirectKey,
+                )
+
+                Field(
+                    label = "Base URL",
+                    value = directBaseUrl,
+                    onValueChange = {
+                        directBaseUrl = it
+                        directTestFeedback = null
+                    },
+                    placeholder = CodexSettings.DEFAULT_DIRECT_BASE_URL,
+                    keyboard = KeyboardType.Uri,
+                )
+
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Chip(
+                        text = if (showDirectKey) "Hide key" else "Show key",
+                        onClick = { showDirectKey = !showDirectKey },
+                        on = showDirectKey,
+                    )
+                    if (directSavedFeedback) {
+                        Text(
+                            text = "Saved encrypted",
+                            color = C.Green,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                }
+
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    SecondaryButton(
+                        text = "Save",
+                        onClick = { saveOrConfirmHostChange(fetchAfter = false) },
+                        modifier = Modifier.weight(1f),
+                    )
+                    PrimaryButton(
+                        text = if (directState.fetchingModels) "Testing…" else "Test & Fetch Models",
+                        enabled = !directState.fetchingModels && directApiKey.isNotBlank(),
+                        onClick = { saveOrConfirmHostChange(fetchAfter = true) },
+                        modifier = Modifier.weight(1.4f),
+                    )
+                }
+
+                if (directState.fetchingModels) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        CircularProgressIndicator(Modifier.size(14.dp), color = C.Accent, strokeWidth = 2.dp)
+                        Text("Contacting ${cleanDirectBaseUrl()}/models…", color = C.Muted, fontSize = 12.sp)
+                    }
+                } else if (directTestFeedback != null) {
+                    val (ok, msg) = directTestFeedback!!
+                    Text(
+                        text = msg,
+                        color = if (ok) C.Green else C.Red,
+                        fontSize = 12.sp,
+                        lineHeight = 16.sp,
+                    )
+                }
+
+                HorizontalDivider(color = C.Divider)
+
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Default Direct model", color = C.Muted, fontSize = 12.5.sp)
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(C.Surface)
+                            .border(1.dp, C.BorderStrong, RoundedCornerShape(12.dp))
+                            .clickable { showDirectModelPicker = true }
+                            .padding(horizontal = 12.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = directDefaultModel.ifBlank { CodexSettings.DEFAULT_DIRECT_MODEL },
+                            color = C.Text,
+                            fontFamily = Mono,
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        CodexIcon(R.drawable.ic_chevron_down, tint = C.Muted, size = 18.dp)
+                    }
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Default reasoning effort", color = C.Muted, fontSize = 12.5.sp)
+                    Segmented(
+                        options = listOf(
+                            "low" to "Low",
+                            "medium" to "Medium",
+                            "high" to "High",
+                            "xhigh" to "XHigh",
+                            "max" to "Max",
+                        ),
+                        selected = directReasoningEffort,
+                        onSelect = {
+                            directReasoningEffort = it
+                            settings.directReasoningEffort = it
+                        },
+                    )
+                }
+
+                SwitchRow(
+                    title = "Show reasoning summaries",
+                    subtitle = "Request reasoning summary stream for reasoning models",
+                    checked = directReasoningSummary,
+                    onCheckedChange = {
+                        directReasoningSummary = it
+                        settings.directReasoningSummary = it
+                    },
+                )
+
+                Field(
+                    label = "System prompt (optional)",
+                    value = directSystemPrompt,
+                    onValueChange = {
+                        directSystemPrompt = it
+                        settings.directSystemPrompt = it
+                    },
+                    placeholder = "Empty = zero extra token overhead",
+                    singleLine = false,
+                )
+
+                SecondaryButton(
+                    text = if (directState.conversations.isEmpty()) {
+                        "Clear local Direct Chat history"
+                    } else {
+                        "Clear local Direct Chat history (${directState.conversations.size})"
+                    },
+                    enabled = directState.conversations.isNotEmpty(),
+                    onClick = { showClearDirectChatsDialog = true },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
 
             Section("Pairing & Server Address") {
                 Field(
@@ -579,6 +822,94 @@ fun SettingsScreen(repo: CodexRepository, onBack: () -> Unit) {
             onDismiss = { showModelPicker = false },
         )
     }
+
+    if (showDirectModelPicker) {
+        DirectModelPickerDialog(
+            models = directState.models,
+            selectedModel = directDefaultModel,
+            onSelect = { chosen ->
+                val clean = chosen.trim()
+                if (clean.isNotEmpty()) {
+                    directDefaultModel = clean
+                    settings.directDefaultModel = clean
+                }
+                showDirectModelPicker = false
+            },
+            onDismiss = { showDirectModelPicker = false },
+        )
+    }
+
+    pendingHostChange?.let { (_, newHost, fetchAfter) ->
+        val oldHost = settings.directHost()
+        AlertDialog(
+            onDismissRequest = { pendingHostChange = null },
+            containerColor = C.Card,
+            title = { Text("Base URL host changed", color = C.Text, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Text(
+                    "You changed the Direct Chat host from $oldHost to $newHost. Keep the saved API key for this new host, or clear it?",
+                    color = C.TextSoft,
+                    fontSize = 14.sp,
+                    lineHeight = 19.sp,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingHostChange = null
+                        applyDirectCredentials(clearKey = false, fetchAfter = fetchAfter)
+                    },
+                ) {
+                    Text("Keep key", color = C.AccentText, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = { pendingHostChange = null }) {
+                        Text("Cancel", color = C.Muted)
+                    }
+                    TextButton(
+                        onClick = {
+                            pendingHostChange = null
+                            applyDirectCredentials(clearKey = true, fetchAfter = false)
+                        },
+                    ) {
+                        Text("Clear key", color = C.Red, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            },
+        )
+    }
+
+    if (showClearDirectChatsDialog) {
+        AlertDialog(
+            onDismissRequest = { showClearDirectChatsDialog = false },
+            containerColor = C.Card,
+            title = { Text("Clear Direct Chat history?", color = C.Text, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Text(
+                    "Permanently delete all local Direct Chat conversations and cached image attachments?",
+                    color = C.TextSoft,
+                    fontSize = 14.sp,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showClearDirectChatsDialog = false
+                        directRepo.clearAllChats()
+                    },
+                ) {
+                    Text("Clear all", color = C.Red, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearDirectChatsDialog = false }) {
+                    Text("Cancel", color = C.Muted)
+                }
+            },
+        )
+    }
 }
 
 @Composable
@@ -790,6 +1121,103 @@ private fun ModelPickerDialog(
                             } else {
                                 Spacer(Modifier.width(18.dp))
                             }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DirectModelPickerDialog(
+    models: List<String>,
+    selectedModel: String,
+    onSelect: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var customModel by remember(selectedModel) { mutableStateOf(selectedModel) }
+    Dialog(onDismissRequest = onDismiss) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(20.dp))
+                .background(C.Card)
+                .border(1.dp, C.BorderStrong, RoundedCornerShape(20.dp))
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Default Direct Model",
+                    color = C.Text,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f),
+                )
+                IconBtn(R.drawable.ic_x, "Close", onDismiss)
+            }
+
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(Modifier.weight(1f)) {
+                    Field(
+                        label = "Custom model ID",
+                        value = customModel,
+                        onValueChange = { customModel = it },
+                        placeholder = CodexSettings.DEFAULT_DIRECT_MODEL,
+                    )
+                }
+                Chip(
+                    text = "Use",
+                    onClick = { if (customModel.isNotBlank()) onSelect(customModel.trim()) },
+                    on = customModel.isNotBlank(),
+                )
+            }
+
+            LazyColumn(
+                Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 320.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                items(models, key = { it }) { m ->
+                    val selected = m == selectedModel
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (selected) C.AccentBg else C.Surface)
+                            .border(
+                                1.dp,
+                                if (selected) C.Accent else C.Border,
+                                RoundedCornerShape(12.dp),
+                            )
+                            .clickable { onSelect(m) }
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text(
+                            text = m,
+                            color = if (selected) C.AccentText else C.Text,
+                            fontFamily = Mono,
+                            fontSize = 13.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (selected) {
+                            CodexIcon(R.drawable.ic_check, tint = C.Accent, size = 18.dp)
+                        } else {
+                            Spacer(Modifier.width(18.dp))
                         }
                     }
                 }

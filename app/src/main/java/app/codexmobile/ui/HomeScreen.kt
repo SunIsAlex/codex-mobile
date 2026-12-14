@@ -52,8 +52,12 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.codexmobile.R
 import app.codexmobile.data.Attachments
+import app.codexmobile.data.ChatMode
 import app.codexmobile.data.CodexRepository
 import app.codexmobile.data.ConnectionStatus
+import app.codexmobile.data.DirectChatRepository
+import app.codexmobile.data.DirectChatSummary
+import app.codexmobile.data.DirectModelCatalog
 import app.codexmobile.data.PendingAttachment
 import app.codexmobile.data.SkillInfo
 import app.codexmobile.data.ThreadSummary
@@ -70,7 +74,9 @@ private val FALLBACK_EFFORTS = listOf("low", "medium", "high")
 @Composable
 fun HomeScreen(
     repo: CodexRepository,
+    directRepo: DirectChatRepository,
     onOpenThread: (String) -> Unit,
+    onOpenDirectChat: (String) -> Unit,
     onOpenFiles: (String) -> Unit,
     onOpenTerminal: (String) -> Unit,
     onOpenUsage: () -> Unit,
@@ -79,12 +85,23 @@ fun HomeScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val state by repo.state.collectAsStateWithLifecycle()
+    val directState by directRepo.state.collectAsStateWithLifecycle()
 
+    var chatMode by remember { mutableStateOf(ChatMode.fromKey(repo.settings.lastChatMode)) }
     var showArchived by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     var hasSearched by remember { mutableStateOf(false) }
     var showFolderDialog by remember { mutableStateOf(false) }
     var pendingDeleteThread by remember { mutableStateOf<ThreadSummary?>(null) }
+    var pendingDeleteDirect by remember { mutableStateOf<DirectChatSummary?>(null) }
+
+    // Direct chat composer state
+    var directPrompt by remember { mutableStateOf("") }
+    var directAttachments by remember { mutableStateOf<List<PendingAttachment>>(emptyList()) }
+    var directModel by remember { mutableStateOf(repo.settings.directDefaultModel) }
+    var directEffort by remember { mutableStateOf(repo.settings.directReasoningEffort.ifBlank { "low" }) }
+    var directSending by remember { mutableStateOf(false) }
+    var directSearch by remember { mutableStateOf("") }
 
     // New task composer state
     var prompt by remember { mutableStateOf("") }
@@ -128,6 +145,23 @@ fun HomeScreen(
             }
             if (added.isNotEmpty()) {
                 attachments = (attachments + added).take(Attachments.MAX_ATTACHMENTS)
+            }
+        }
+    }
+
+    val directImagePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetMultipleContents(),
+    ) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        scope.launch {
+            val remainingSlots = (Attachments.MAX_ATTACHMENTS - directAttachments.size).coerceAtLeast(0)
+            val added = mutableListOf<PendingAttachment>()
+            for (uri in uris.take(remainingSlots)) {
+                val res = withContext(Dispatchers.IO) { Attachments.readFromUri(context, uri) }
+                res.onSuccess { if (it.isImage) added += it }
+            }
+            if (added.isNotEmpty()) {
+                directAttachments = (directAttachments + added).take(Attachments.MAX_ATTACHMENTS)
             }
         }
     }
@@ -177,13 +211,94 @@ fun HomeScreen(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                ConnectionPill(state.connection)
+                if (chatMode == ChatMode.AGENT) {
+                    ConnectionPill(state.connection)
+                } else {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                        StatusDot(if (repo.settings.isDirectConfigured()) C.Green else C.Amber, size = 7.dp)
+                        Text(
+                            text = if (repo.settings.isDirectConfigured()) "Direct API · Low token" else "Direct API · Setup key",
+                            color = C.Muted,
+                            fontSize = 11.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
             }
-            IconBtn(R.drawable.ic_gauge, "Usage", onClick = onOpenUsage, tint = usageTint)
-            IconBtn(R.drawable.ic_folder, "Files", onClick = { onOpenFiles(state.selectedWorkspaceCwd) })
-            IconBtn(R.drawable.ic_terminal, "Terminal", onClick = { onOpenTerminal(state.selectedWorkspaceCwd) })
+            if (chatMode == ChatMode.AGENT) {
+                IconBtn(R.drawable.ic_gauge, "Usage", onClick = onOpenUsage, tint = usageTint)
+                IconBtn(R.drawable.ic_folder, "Files", onClick = { onOpenFiles(state.selectedWorkspaceCwd) })
+                IconBtn(R.drawable.ic_terminal, "Terminal", onClick = { onOpenTerminal(state.selectedWorkspaceCwd) })
+            }
             IconBtn(R.drawable.ic_settings, "Settings", onClick = onOpenSettings)
         }
+
+        // Top-level mode switch: Agent (codex app-server) vs Direct Chat (lean API)
+        Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
+            Segmented(
+                options = listOf(
+                    ChatMode.AGENT to "Agent",
+                    ChatMode.DIRECT to "Direct Chat (${directState.conversations.size})",
+                ),
+                selected = chatMode,
+                onSelect = { mode ->
+                    chatMode = mode
+                    repo.settings.lastChatMode = mode.key
+                    if (mode == ChatMode.DIRECT) directRepo.refreshList()
+                },
+            )
+        }
+
+        if (chatMode == ChatMode.DIRECT) {
+            DirectHomeContent(
+                directRepo = directRepo,
+                directState = directState,
+                searchQuery = directSearch,
+                onSearchChange = { directSearch = it },
+                prompt = directPrompt,
+                onPromptChange = { directPrompt = it },
+                attachments = directAttachments,
+                onAddImage = { directImagePicker.launch("image/*") },
+                onRemoveAttachment = { id -> directAttachments = directAttachments.filterNot { it.id == id } },
+                selectedModel = directModel,
+                onSelectModel = { m ->
+                    directModel = m
+                    repo.settings.directDefaultModel = m
+                },
+                selectedEffort = directEffort,
+                onSelectEffort = { e ->
+                    directEffort = e
+                    repo.settings.directReasoningEffort = e
+                },
+                sending = directSending,
+                onOpenChat = onOpenDirectChat,
+                onDeleteChat = { pendingDeleteDirect = it },
+                onOpenSettings = onOpenSettings,
+                onSend = {
+                    if (directSending) return@DirectHomeContent
+                    val p = directPrompt.trim()
+                    val atts = directAttachments
+                    if (p.isEmpty() && atts.isEmpty()) return@DirectHomeContent
+                    directSending = true
+                    val caps = DirectModelCatalog.capabilitiesFor(directModel)
+                    val eff = if (caps.supportsReasoning) directEffort else null
+                    scope.launch {
+                        val newId = directRepo.createChatAndSend(
+                            text = p,
+                            attachments = atts,
+                            model = directModel,
+                            effort = eff,
+                        )
+                        directSending = false
+                        directPrompt = ""
+                        directAttachments = emptyList()
+                        onOpenDirectChat(newId)
+                    }
+                },
+                modifier = Modifier.weight(1f),
+            )
+        } else {
 
         // Connection banner when not Ready
         if (state.connection != ConnectionStatus.Ready) {
@@ -399,6 +514,38 @@ fun HomeScreen(
                         selectedSkills = emptyList()
                         onOpenThread(newId)
                     }
+                }
+            },
+        )
+        }
+    }
+
+    val delDirect = pendingDeleteDirect
+    if (delDirect != null) {
+        AlertDialog(
+            onDismissRequest = { pendingDeleteDirect = null },
+            containerColor = C.Card,
+            title = { Text("Delete chat?", color = C.Text, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Text(
+                    "Permanently delete \"${delDirect.title}\" and its local attachments?",
+                    color = C.TextSoft,
+                    fontSize = 14.sp,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        directRepo.deleteChat(delDirect.id)
+                        pendingDeleteDirect = null
+                    },
+                ) {
+                    Text("Delete", color = C.Red, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteDirect = null }) {
+                    Text("Cancel", color = C.Muted)
                 }
             },
         )
@@ -991,5 +1138,337 @@ private fun shortenWorkspacePath(path: String): String {
         clean == termuxHome -> "~"
         clean.startsWith("$termuxHome/") -> "~/${clean.removePrefix("$termuxHome/")}"
         else -> clean.substringAfterLast('/').ifBlank { clean }
+    }
+}
+
+@Composable
+private fun DirectHomeContent(
+    directRepo: DirectChatRepository,
+    directState: app.codexmobile.data.DirectChatUiState,
+    searchQuery: String,
+    onSearchChange: (String) -> Unit,
+    prompt: String,
+    onPromptChange: (String) -> Unit,
+    attachments: List<PendingAttachment>,
+    onAddImage: () -> Unit,
+    onRemoveAttachment: (String) -> Unit,
+    selectedModel: String,
+    onSelectModel: (String) -> Unit,
+    selectedEffort: String,
+    onSelectEffort: (String) -> Unit,
+    sending: Boolean,
+    onOpenChat: (String) -> Unit,
+    onDeleteChat: (DirectChatSummary) -> Unit,
+    onOpenSettings: () -> Unit,
+    onSend: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val configured = directRepo.settings.isDirectConfigured()
+    val caps = remember(selectedModel) { DirectModelCatalog.capabilitiesFor(selectedModel) }
+    var modelMenuExpanded by remember { mutableStateOf(false) }
+    var effortMenuExpanded by remember { mutableStateOf(false) }
+
+    val filtered = remember(directState.conversations, searchQuery) {
+        val q = searchQuery.trim().lowercase()
+        if (q.isEmpty()) directState.conversations
+        else directState.conversations.filter { c ->
+            c.title.lowercase().contains(q) ||
+                c.preview.lowercase().contains(q) ||
+                c.model.lowercase().contains(q)
+        }
+    }
+
+    Column(modifier.fillMaxWidth()) {
+        if (!configured) {
+            StatusBanner(
+                text = "Set your OpenAI API key to chat directly (~20 tokens overhead, no Termux server needed).",
+                tone = BannerTone.Warning,
+                trailingLabel = "Setup",
+                onClick = onOpenSettings,
+            )
+        } else if (!directState.lastError.isNullOrBlank()) {
+            StatusBanner(
+                text = directState.lastError.orEmpty(),
+                tone = BannerTone.Error,
+                trailingLabel = "Dismiss",
+                onClick = { directRepo.clearError() },
+            )
+        }
+
+        // Search bar
+        Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = onSearchChange,
+                placeholder = { Text("Search direct chats…", color = C.Faint, fontSize = 13.5.sp) },
+                leadingIcon = { CodexIcon(R.drawable.ic_search, tint = C.Muted, size = 17.dp) },
+                trailingIcon = if (searchQuery.isNotEmpty()) {
+                    {
+                        IconButton(onClick = { onSearchChange("") }, modifier = Modifier.size(32.dp)) {
+                            CodexIcon(R.drawable.ic_x, tint = C.Muted, size = 15.dp, contentDescription = "Clear search")
+                        }
+                    }
+                } else null,
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedContainerColor = C.Surface,
+                    unfocusedContainerColor = C.Surface,
+                    focusedBorderColor = C.Accent,
+                    unfocusedBorderColor = C.Border,
+                    focusedTextColor = C.Text,
+                    unfocusedTextColor = C.Text,
+                ),
+            )
+        }
+
+        // Local Direct Chat list
+        LazyColumn(
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (filtered.isEmpty()) {
+                item(key = "direct_empty") {
+                    EmptyState(
+                        title = if (searchQuery.isNotBlank()) "No matching chats" else "Direct Chat",
+                        subtitle = if (searchQuery.isNotBlank()) {
+                            "Try a different search query."
+                        } else {
+                            "Fast, low-token chat via OpenAI Responses API — no Termux server required. Supports LaTeX, inline SVG/HTML preview, and images."
+                        },
+                        icon = R.drawable.ic_send,
+                    )
+                }
+            } else {
+                items(filtered, key = { it.id }) { chat ->
+                    DirectChatCard(
+                        chat = chat,
+                        isStreaming = directState.isStreamingChat(chat.id),
+                        onClick = { onOpenChat(chat.id) },
+                        onDelete = { onDeleteChat(chat) },
+                    )
+                }
+            }
+        }
+
+        // Bottom Direct Chat composer
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .background(C.Card)
+                .border(1.dp, C.Border, RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp))
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (attachments.isNotEmpty()) {
+                Row(
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    for (att in attachments) {
+                        Chip(
+                            text = att.name,
+                            onClick = { onRemoveAttachment(att.id) },
+                            icon = R.drawable.ic_image,
+                            on = true,
+                        )
+                    }
+                }
+            }
+
+            Row(
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box {
+                    Chip(
+                        text = selectedModel.ifBlank { "Model" },
+                        onClick = { modelMenuExpanded = true },
+                        icon = R.drawable.ic_chevron_down,
+                        on = true,
+                    )
+                    DropdownMenu(
+                        expanded = modelMenuExpanded,
+                        onDismissRequest = { modelMenuExpanded = false },
+                        containerColor = C.Surface,
+                    ) {
+                        for (m in directState.models) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        m,
+                                        color = if (m == selectedModel) C.AccentText else C.Text,
+                                        fontWeight = if (m == selectedModel) FontWeight.SemiBold else FontWeight.Normal,
+                                    )
+                                },
+                                onClick = {
+                                    modelMenuExpanded = false
+                                    onSelectModel(m)
+                                },
+                            )
+                        }
+                    }
+                }
+
+                if (caps.supportsReasoning && caps.supportedEfforts.isNotEmpty()) {
+                    Box {
+                        Chip(
+                            text = "Effort: $selectedEffort",
+                            onClick = { effortMenuExpanded = true },
+                        )
+                        DropdownMenu(
+                            expanded = effortMenuExpanded,
+                            onDismissRequest = { effortMenuExpanded = false },
+                            containerColor = C.Surface,
+                        ) {
+                            for (e in caps.supportedEfforts) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            e,
+                                            color = if (e == selectedEffort) C.AccentText else C.Text,
+                                            fontWeight = if (e == selectedEffort) FontWeight.SemiBold else FontWeight.Normal,
+                                        )
+                                    },
+                                    onClick = {
+                                        effortMenuExpanded = false
+                                        onSelectEffort(e)
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            val canSend = configured && !sending && (prompt.isNotBlank() || attachments.isNotEmpty())
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.Bottom,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                IconBtn(
+                    res = R.drawable.ic_image,
+                    label = "Attach image",
+                    onClick = onAddImage,
+                    tint = if (caps.supportsVision) C.Muted else C.Faint,
+                    enabled = caps.supportsVision && attachments.size < Attachments.MAX_ATTACHMENTS,
+                )
+
+                OutlinedTextField(
+                    value = prompt,
+                    onValueChange = onPromptChange,
+                    placeholder = {
+                        Text(
+                            text = if (configured) "Direct message…" else "Set API key in Settings…",
+                            color = C.Faint,
+                            fontSize = 14.sp,
+                        )
+                    },
+                    maxLines = 5,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedContainerColor = C.Surface,
+                        unfocusedContainerColor = C.Surface,
+                        focusedBorderColor = C.Accent,
+                        unfocusedBorderColor = C.Border,
+                        focusedTextColor = C.Text,
+                        unfocusedTextColor = C.Text,
+                    ),
+                )
+
+                Box(
+                    Modifier
+                        .size(46.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(if (canSend) C.Accent else C.Surface2)
+                        .clickable(enabled = canSend, onClick = onSend),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (sending) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            color = C.OnAccent,
+                            strokeWidth = 2.dp,
+                        )
+                    } else {
+                        CodexIcon(
+                            res = R.drawable.ic_send,
+                            tint = if (canSend) C.OnAccent else C.Faint,
+                            size = 20.dp,
+                            contentDescription = "Start direct chat",
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DirectChatCard(
+    chat: DirectChatSummary,
+    isStreaming: Boolean,
+    onClick: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(C.Card)
+            .border(1.dp, C.Border, RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 13.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (isStreaming) {
+                    StatusDot(C.Accent, size = 7.dp)
+                }
+                Text(
+                    text = chat.title.ifBlank { "New chat" },
+                    color = C.Text,
+                    fontSize = 14.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (chat.preview.isNotBlank()) {
+                Text(
+                    text = chat.preview,
+                    color = C.Muted,
+                    fontSize = 12.5.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(chat.model, color = C.AccentText, fontSize = 11.sp, fontFamily = Mono)
+                if (!chat.effort.isNullOrBlank()) {
+                    Text("· ${chat.effort}", color = C.Faint, fontSize = 11.sp)
+                }
+                Text("· ${chat.messageCount} msgs", color = C.Faint, fontSize = 11.sp)
+                if (chat.updatedAtMs > 0L) {
+                    Text("· ${relativeTime(chat.updatedAtMs)}", color = C.Faint, fontSize = 11.sp)
+                }
+            }
+        }
+        IconBtn(
+            res = R.drawable.ic_x,
+            label = "Delete chat",
+            onClick = onDelete,
+            tint = C.Faint,
+        )
     }
 }

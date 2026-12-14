@@ -29,12 +29,14 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.codexmobile.R
 import app.codexmobile.data.CodexRepository
+import app.codexmobile.data.DirectChatRepository
 import app.codexmobile.data.PairInput
 import app.codexmobile.notify.CodexService
 
 private sealed interface CodexRoute {
     data object Home : CodexRoute
     data class Session(val threadId: String) : CodexRoute
+    data class Direct(val chatId: String) : CodexRoute
     data class Diff(val threadId: String) : CodexRoute
     data class Files(val rootPath: String) : CodexRoute
     data class Terminal(val cwd: String) : CodexRoute
@@ -45,6 +47,7 @@ private sealed interface CodexRoute {
 @Composable
 fun CodexNavHost(
     repo: CodexRepository,
+    directRepo: DirectChatRepository,
     initialRoute: String?,
     onRouteConsumed: () -> Unit,
 ) {
@@ -78,6 +81,14 @@ fun CodexNavHost(
                     backStack.add(CodexRoute.Session(id))
                 }
             }
+            raw.startsWith("direct/") -> {
+                val id = raw.removePrefix("direct/").trim()
+                if (id.isNotBlank()) {
+                    backStack.clear()
+                    backStack.add(CodexRoute.Home)
+                    backStack.add(CodexRoute.Direct(id))
+                }
+            }
             raw == "usage" -> push(CodexRoute.Usage)
             raw == "settings" -> push(CodexRoute.Settings)
         }
@@ -97,7 +108,9 @@ fun CodexNavHost(
         when (current) {
             CodexRoute.Home -> HomeScreen(
                 repo = repo,
+                directRepo = directRepo,
                 onOpenThread = { push(CodexRoute.Session(it)) },
+                onOpenDirectChat = { push(CodexRoute.Direct(it)) },
                 onOpenFiles = { push(CodexRoute.Files(it)) },
                 onOpenTerminal = { push(CodexRoute.Terminal(it)) },
                 onOpenUsage = { push(CodexRoute.Usage) },
@@ -110,6 +123,13 @@ fun CodexNavHost(
                 onOpenDiff = { push(CodexRoute.Diff(it)) },
                 onOpenFiles = { push(CodexRoute.Files(it)) },
                 onOpenTerminal = { push(CodexRoute.Terminal(it)) },
+            )
+            is CodexRoute.Direct -> DirectChatScreen(
+                repo = repo,
+                directRepo = directRepo,
+                chatId = current.chatId,
+                onBack = { pop() },
+                onOpenSettings = { push(CodexRoute.Settings) },
             )
             is CodexRoute.Diff -> {
                 val thread = state.threadDetails[current.threadId]
@@ -137,6 +157,7 @@ fun CodexNavHost(
             )
             CodexRoute.Settings -> SettingsScreen(
                 repo = repo,
+                directRepo = directRepo,
                 onBack = { pop() },
             )
         }

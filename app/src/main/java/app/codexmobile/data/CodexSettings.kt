@@ -126,6 +126,74 @@ class CodexSettings(context: Context) {
         get() = prefs.getInt("terminal_font", 13)
         set(value) = prefs.edit().putInt("terminal_font", value.coerceIn(9, 22)).apply()
 
+    // --- Direct Chat (OpenAI /v1/responses) independent settings ---
+
+    /** OpenAI API key for Direct Chat mode, protected with Android Keystore AES-GCM (fresh IV). */
+    var directApiKey: String
+        get() {
+            val enc = prefs.getString("direct_api_key_enc", null)
+            if (!enc.isNullOrBlank()) {
+                val decrypted = decryptToken(enc)
+                if (decrypted != null) return decrypted
+            }
+            return prefs.getString("direct_api_key_plain", "").orEmpty()
+        }
+        set(value) {
+            val trimmed = value.trim()
+            val editor = prefs.edit()
+            if (trimmed.isEmpty()) {
+                editor.remove("direct_api_key_enc").remove("direct_api_key_plain").apply()
+                return
+            }
+            val encrypted = encryptToken(trimmed)
+            if (encrypted != null) {
+                editor.putString("direct_api_key_enc", encrypted).remove("direct_api_key_plain").apply()
+            } else {
+                editor.putString("direct_api_key_plain", trimmed).remove("direct_api_key_enc").apply()
+            }
+        }
+
+    var directBaseUrl: String
+        get() = prefs.getString("direct_base_url", DEFAULT_DIRECT_BASE_URL)?.trim().orEmpty()
+            .ifBlank { DEFAULT_DIRECT_BASE_URL }
+        set(value) {
+            val clean = value.trim().trimEnd('/').ifBlank { DEFAULT_DIRECT_BASE_URL }
+            prefs.edit().putString("direct_base_url", clean).apply()
+        }
+
+    var directDefaultModel: String
+        get() = prefs.getString("direct_default_model", DEFAULT_DIRECT_MODEL)?.trim().orEmpty()
+            .ifBlank { DEFAULT_DIRECT_MODEL }
+        set(value) = prefs.edit().putString("direct_default_model", value.trim()).apply()
+
+    var directReasoningEffort: String
+        get() = prefs.getString("direct_reasoning_effort", "low")?.trim().orEmpty()
+        set(value) = prefs.edit().putString("direct_reasoning_effort", value.trim()).apply()
+
+    var directReasoningSummary: Boolean
+        get() = prefs.getBoolean("direct_reasoning_summary", false)
+        set(value) = prefs.edit().putBoolean("direct_reasoning_summary", value).apply()
+
+    var directSystemPrompt: String
+        get() = prefs.getString("direct_system_prompt", "").orEmpty()
+        set(value) = prefs.edit().putString("direct_system_prompt", value).apply()
+
+    var directCachedModels: List<String>
+        get() {
+            val raw = prefs.getString("direct_cached_models", "").orEmpty()
+            if (raw.isBlank()) return emptyList()
+            return raw.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
+        }
+        set(value) = prefs.edit().putString("direct_cached_models", value.joinToString("\n")).apply()
+
+    var lastChatMode: String
+        get() = prefs.getString("last_chat_mode", "agent") ?: "agent"
+        set(value) = prefs.edit().putString("last_chat_mode", value).apply()
+
+    fun isDirectConfigured(): Boolean = directApiKey.isNotBlank() && directBaseUrl.isNotBlank()
+
+    fun directHost(): String = runCatching { URI(directBaseUrl).host?.lowercase().orEmpty() }.getOrDefault("")
+
     val wsUrl: String
         get() = PairInput(host, port, scheme, authToken.ifBlank { null }).wsUrl
 
@@ -210,6 +278,8 @@ class CodexSettings(context: Context) {
     companion object {
         const val DEFAULT_PORT = 8780
         const val DEFAULT_WORKDIR = "/data/data/com.termux/files/home"
+        const val DEFAULT_DIRECT_BASE_URL = "https://api.openai.com/v1"
+        const val DEFAULT_DIRECT_MODEL = "gpt-6-luna"
         private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
         private const val KEY_ALIAS = "codex_mobile_ws_token_key"
         private const val AES_GCM = "AES/GCM/NoPadding"
