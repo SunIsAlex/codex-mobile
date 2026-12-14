@@ -1,0 +1,7 @@
+#!/bin/sh
+cd "$(dirname "$0")/.." || exit 1
+if [ -d /data/ccm/home/.gradle ] && [ -w /data/ccm/home/.gradle ]; then
+  export GRADLE_USER_HOME=/data/ccm/home/.gradle
+fi
+AAPT2=/data/data/com.termux/files/usr/bin/aapt2
+exec ./gradlew -Pandroid.aapt2FromMavenOverride="$AAPT2" --console=plain "$@"

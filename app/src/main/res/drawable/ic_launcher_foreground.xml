@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Stylized geometric whale / spark emblem inside safe zone (30..78) -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M34,62 C34,47 45,38 59,38 C68,38 75,43 76,51 C70,48 64,49 60,54 C64,56 70,56 75,54 C74,65 65,72 53,72 C41,72 34,68 34,62 Z" />
+    <path
+        android:fillColor="#FF0D8A6B"
+        android:pathData="M54,48 m-3,0 a3,3 0 1,0 6,0 a3,3 0 1,0 -6,0" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M31,42 L35,34 L39,42 L47,46 L39,50 L35,58 L31,50 L23,46 Z" />
+</vector>

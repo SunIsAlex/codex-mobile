@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="terminal"
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_terminal"
+        android:shortcutShortLabel="@string/shortcut_terminal"
+        android:shortcutLongLabel="@string/shortcut_terminal_long">
+        <intent
+            android:action="app.codexmobile.OPEN_TERMINAL"
+            android:targetPackage="app.codexmobile"
+            android:targetClass="app.codexmobile.MainActivity">
+            <extra android:name="screen" android:value="terminal" />
+        </intent>
+    </shortcut>
+</shortcuts>
