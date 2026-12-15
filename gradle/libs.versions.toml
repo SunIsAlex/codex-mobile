@@ -10,6 +10,7 @@ serialization = "1.11.0"
 okhttp = "4.12.0"
 junit = "4.13.2"
 latex = "1.7.2"
+markdownRenderer = "0.46.0"
 
 [libraries]
 androidx-core-ktx = { module = "androidx.core:core-ktx", version.ref = "coreKtx" }
@@ -26,6 +27,7 @@ okhttp = { module = "com.squareup.okhttp3:okhttp", version.ref = "okhttp" }
 okhttp-mockwebserver = { module = "com.squareup.okhttp3:mockwebserver", version.ref = "okhttp" }
 latex-renderer = { module = "io.github.huarangmeng:latex-renderer-android", version.ref = "latex" }
 latex-fonts-katex = { module = "io.github.huarangmeng:latex-fonts-katex-android", version.ref = "latex" }
+markdown-renderer-m3 = { module = "com.mikepenz:multiplatform-markdown-renderer-m3", version.ref = "markdownRenderer" }
 junit = { module = "junit:junit", version.ref = "junit" }
 
 [plugins]

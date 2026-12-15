@@ -10,7 +10,10 @@ import app.codexmobile.data.ThreadState
 import app.codexmobile.data.ThreadSummary
 import app.codexmobile.data.codexJson
 import app.codexmobile.ui.ArtifactKind
+import app.codexmobile.ui.LatexBlock
+import app.codexmobile.ui.MarkdownSegment
 import app.codexmobile.ui.MediaEmbed
+import app.codexmobile.ui.RenderableFence
 import app.codexmobile.ui.classifyArtifactKind
 import app.codexmobile.ui.isLocalAttachmentTarget
 import app.codexmobile.ui.isRenderableCodeFence
@@ -231,5 +234,22 @@ class CodexProtocolAndReducerTest {
         assertEquals(ArtifactKind.Image, classifyArtifactKind("shot.png"))
         assertEquals(ArtifactKind.Svg, isRenderableCodeFence("svg", "<svg></svg>"))
         assertEquals(ArtifactKind.Html, isRenderableCodeFence("html", "<div>hi</div>"))
+
+        // GFM tables stay intact in MarkdownSegment for multiplatform-markdown-renderer-m3
+        val tableMd = """
+            | Model | Score |
+            | --- | ---: |
+            | GPT-6.3 | 98 |
+
+            $$ E = mc^2 $$
+
+            ```svg
+            <svg viewBox="0 0 10 10"></svg>
+            ```
+        """.trimIndent()
+        val tBlocks = parseBlocks(tableMd)
+        assertTrue(tBlocks.any { it is MarkdownSegment && it.markdown.contains("| Model | Score |") })
+        assertTrue(tBlocks.any { it is LatexBlock && it.formula == "E = mc^2" })
+        assertTrue(tBlocks.any { it is RenderableFence && it.kind == ArtifactKind.Svg })
     }
 }

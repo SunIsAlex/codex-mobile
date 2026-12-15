@@ -19,6 +19,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -29,9 +30,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -46,16 +51,20 @@ import com.hrm.latex.renderer.measure.LatexMeasurerState
 import com.hrm.latex.renderer.measure.rememberLatexMeasurer
 import com.hrm.latex.renderer.model.LatexConfig
 import com.hrm.latex.renderer.model.LatexTheme
+import com.mikepenz.markdown.m3.Markdown
+import com.mikepenz.markdown.m3.markdownColor
+import com.mikepenz.markdown.m3.markdownTypography
 import kotlinx.coroutines.delay
 
 internal sealed interface Block
-internal data class Prose(val text: String) : Block
-internal data class Fence(val code: String, val language: String = "") : Block
-internal data class Heading(val text: String) : Block
+internal data class MarkdownSegment(val markdown: String) : Block
+internal data class RenderableFence(val code: String, val kind: ArtifactKind) : Block
 internal data class LatexBlock(val formula: String) : Block
 internal data class MediaEmbed(val alt: String, val target: String) : Block
 
 private val STANDALONE_IMAGE_REGEX = Regex("""^!\[([^\]\n]*)]\(([^)\s]+)\)$""")
+private val INLINE_MATH_DETECT_REGEX = Regex("""(?<!\\)\\\((.+?)\\\)|(?<![\$])\$(?!\s)([^$\n]+?)(?<![\s\\])\$(?!\d)""")
+private val TABLE_DETECT_REGEX = Regex("""(?m)^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?$""")
 
 @Composable
 fun RichText(
@@ -74,14 +83,23 @@ fun RichText(
             theme = if (isDark) LatexTheme.dark(color, Color.Transparent) else LatexTheme.light(color, Color.Transparent),
         )
     }
-    val headingLatexConfig = remember(isDark) {
-        LatexConfig(
-            fontSize = 16.sp,
-            theme = if (isDark) LatexTheme.dark(C.Text, Color.Transparent) else LatexTheme.light(C.Text, Color.Transparent),
-        )
-    }
     val measurer = rememberLatexMeasurer(latexConfig)
-    val headingMeasurer = rememberLatexMeasurer(headingLatexConfig)
+    val defaultUriHandler = LocalUriHandler.current
+
+    val uriHandler = remember(defaultUriHandler, baseCwd, onOpenArtifact) {
+        object : UriHandler {
+            override fun openUri(uri: String) {
+                if (onOpenArtifact != null && isLocalAttachmentTarget(uri)) {
+                    val resolved = resolveAttachmentPath(uri, baseCwd)
+                    val kind = classifyArtifactKind(resolved)
+                    val title = resolved.substringAfterLast('/').ifBlank { uri }
+                    onOpenArtifact(ArtifactTarget(title = title, kind = kind, path = resolved))
+                } else {
+                    runCatching { defaultUriHandler.openUri(uri) }
+                }
+            }
+        }
+    }
 
     val handleLocalLink: ((String, String) -> Unit)? = remember(baseCwd, onOpenArtifact) {
         if (onOpenArtifact == null) null
@@ -93,69 +111,101 @@ fun RichText(
         }
     }
 
-    SelectionContainer(modifier) {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            for (block in blocks) when (block) {
-                is MediaEmbed -> {
-                    if (repo != null && onOpenArtifact != null && isLocalAttachmentTarget(block.target)) {
-                        InlinePathAttachmentCard(
-                            alt = block.alt,
-                            rawTarget = block.target,
-                            baseCwd = baseCwd,
-                            repo = repo,
-                            onOpenArtifact = onOpenArtifact,
-                        )
-                    } else {
-                        val fallbackLabel = block.alt.ifBlank { block.target }
-                        Text(
-                            text = fallbackLabel,
-                            color = C.AccentText,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Medium,
-                        )
+    val mdColors = markdownColor(
+        text = color,
+        codeBackground = C.Code,
+        inlineCodeBackground = Color_InlineCodeBg,
+        dividerColor = C.Divider,
+        tableBackground = C.Surface,
+        darkTheme = isDark,
+    )
+    val mdTypography = markdownTypography(
+        h1 = TextStyle(fontSize = 20.sp, lineHeight = 27.sp, fontWeight = FontWeight.Bold, color = C.Text),
+        h2 = TextStyle(fontSize = 18.sp, lineHeight = 25.sp, fontWeight = FontWeight.Bold, color = C.Text),
+        h3 = TextStyle(fontSize = 16.sp, lineHeight = 23.sp, fontWeight = FontWeight.SemiBold, color = C.Text),
+        h4 = TextStyle(fontSize = 15.sp, lineHeight = 22.sp, fontWeight = FontWeight.SemiBold, color = C.Text),
+        h5 = TextStyle(fontSize = 14.5.sp, lineHeight = 21.sp, fontWeight = FontWeight.SemiBold, color = C.Text),
+        h6 = TextStyle(fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold, color = C.Muted),
+        text = TextStyle(fontSize = 15.sp, lineHeight = 22.sp, color = color),
+        paragraph = TextStyle(fontSize = 15.sp, lineHeight = 22.sp, color = color),
+        ordered = TextStyle(fontSize = 15.sp, lineHeight = 22.sp, color = color),
+        bullet = TextStyle(fontSize = 15.sp, lineHeight = 22.sp, color = color),
+        list = TextStyle(fontSize = 15.sp, lineHeight = 22.sp, color = color),
+        quote = TextStyle(fontSize = 14.5.sp, lineHeight = 21.sp, fontStyle = FontStyle.Italic, color = C.TextSoft),
+        code = TextStyle(fontFamily = Mono, fontSize = 13.sp, lineHeight = 19.sp, color = C.TextSoft),
+        inlineCode = TextStyle(fontFamily = Mono, fontSize = 13.5.sp, color = C.AccentPill),
+        textLink = TextLinkStyles(
+            style = SpanStyle(
+                color = C.AccentText,
+                textDecoration = TextDecoration.Underline,
+            ),
+        ),
+        table = TextStyle(fontSize = 13.5.sp, lineHeight = 19.sp, color = color),
+    )
+
+    CompositionLocalProvider(LocalUriHandler provides uriHandler) {
+        SelectionContainer(modifier) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                for (block in blocks) when (block) {
+                    is MediaEmbed -> {
+                        if (repo != null && onOpenArtifact != null && isLocalAttachmentTarget(block.target)) {
+                            InlinePathAttachmentCard(
+                                alt = block.alt,
+                                rawTarget = block.target,
+                                baseCwd = baseCwd,
+                                repo = repo,
+                                onOpenArtifact = onOpenArtifact,
+                            )
+                        } else {
+                            Text(
+                                text = block.alt.ifBlank { block.target },
+                                color = C.AccentText,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
                     }
-                }
-                is Fence -> {
-                    val renderableKind = isRenderableCodeFence(block.language, block.code)
-                    if (renderableKind != null && onOpenArtifact != null) {
-                        InlineArtifactCard(
-                            title = if (renderableKind == ArtifactKind.Svg) "SVG Preview" else "HTML Preview",
-                            kind = renderableKind,
-                            content = block.code,
-                            onOpenFullscreen = onOpenArtifact,
-                        )
-                    } else {
-                        CodeBlock(block.code, language = block.language)
+                    is RenderableFence -> {
+                        if (onOpenArtifact != null) {
+                            InlineArtifactCard(
+                                title = if (block.kind == ArtifactKind.Svg) "SVG Preview" else "HTML Preview",
+                                kind = block.kind,
+                                content = block.code,
+                                onOpenFullscreen = onOpenArtifact,
+                            )
+                        } else {
+                            CodeBlock(block.code, language = if (block.kind == ArtifactKind.Svg) "svg" else "html")
+                        }
                     }
-                }
-                is LatexBlock -> LatexMathBlock(block.formula)
-                is Heading -> {
-                    val (annotated, inlineMap) = remember(block.text, headingLatexConfig, handleLocalLink) {
-                        val map = mutableMapOf<String, InlineTextContent>()
-                        val str = inlineText(block.text, headingMeasurer, headingLatexConfig, map, handleLocalLink)
-                        str to map
+                    is LatexBlock -> LatexMathBlock(block.formula)
+                    is MarkdownSegment -> {
+                        val hasInlineMath = remember(block.markdown) {
+                            !TABLE_DETECT_REGEX.containsMatchIn(block.markdown) &&
+                                !block.markdown.contains("```") &&
+                                INLINE_MATH_DETECT_REGEX.containsMatchIn(block.markdown)
+                        }
+                        if (hasInlineMath) {
+                            val (annotated, inlineMap) = remember(block.markdown, latexConfig, handleLocalLink) {
+                                val map = mutableMapOf<String, InlineTextContent>()
+                                val str = inlineText(block.markdown, measurer, latexConfig, map, handleLocalLink)
+                                str to map
+                            }
+                            Text(
+                                text = annotated,
+                                inlineContent = inlineMap,
+                                color = color,
+                                fontSize = 15.sp,
+                                lineHeight = 22.sp,
+                            )
+                        } else {
+                            Markdown(
+                                content = block.markdown,
+                                colors = mdColors,
+                                typography = mdTypography,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
                     }
-                    Text(
-                        text = annotated,
-                        inlineContent = inlineMap,
-                        color = C.Text,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-                is Prose -> {
-                    val (annotated, inlineMap) = remember(block.text, latexConfig, handleLocalLink) {
-                        val map = mutableMapOf<String, InlineTextContent>()
-                        val str = inlineText(block.text, measurer, latexConfig, map, handleLocalLink)
-                        str to map
-                    }
-                    Text(
-                        text = annotated,
-                        inlineContent = inlineMap,
-                        color = color,
-                        fontSize = 15.sp,
-                        lineHeight = 22.sp,
-                    )
                 }
             }
         }
@@ -221,33 +271,40 @@ fun LatexMathBlock(formula: String, modifier: Modifier = Modifier) {
 private val Color_Body get() = C.Text.copy(alpha = 0.92f)
 private val Color_InlineCodeBg get() = C.Text.copy(alpha = if (C.palette.dark) 0.11f else 0.08f)
 
+/**
+ * Splits raw Markdown into standard GFM segments (delegated to `multiplatform-markdown-renderer-m3`)
+ * and specialized blocks (KaTeX display math, local SVG/HTML/image embeds, and live SVG/HTML fences).
+ */
 internal fun parseBlocks(text: String): List<Block> {
     val blocks = mutableListOf<Block>()
-    val prose = StringBuilder()
+    val mdBuf = StringBuilder()
 
-    fun flushProse() {
-        val p = prose.toString().trim('\n')
-        prose.clear()
-        if (p.isBlank()) return
+    fun flushMd() {
+        val raw = mdBuf.toString().trim('\n')
+        mdBuf.clear()
+        if (raw.isBlank()) return
 
-        val codeRanges = mutableListOf<IntRange>()
-        val codeRegex = Regex("""(?<!`)``+([^\n]+?)``+(?!`)|(?<!`)`([^`\n]+)`(?!`)""")
-        for (m in codeRegex.findAll(p)) {
-            codeRanges.add(m.range)
+        // Extract inline display math `$$...$$` or `\[...\]` outside code spans/fences
+        if (!raw.contains("```") && (raw.contains("$$") || raw.contains("\\["))) {
+            val codeRanges = mutableListOf<IntRange>()
+            val codeRegex = Regex("""(?<!`)``+([^\n]+?)``+(?!`)|(?<!`)`([^`\n]+)`(?!`)""")
+            for (m in codeRegex.findAll(raw)) codeRanges.add(m.range)
+
+            val displayMathRegex = Regex("""(?s)(?<!\\)\$\$(.+?)(?<!\\)\$\$|(?<!\\)\\\[(.+?)(?<!\\)\\\]""")
+            var last = 0
+            for (m in displayMathRegex.findAll(raw)) {
+                if (codeRanges.any { it.first <= m.range.first && m.range.last <= it.last }) continue
+                val before = raw.substring(last, m.range.first).trim()
+                if (before.isNotBlank()) blocks.add(MarkdownSegment(before))
+                val formula = (m.groupValues[1].ifEmpty { m.groupValues[2] }).trim()
+                if (formula.isNotEmpty()) blocks.add(LatexBlock(formula))
+                last = m.range.last + 1
+            }
+            val after = raw.substring(last).trim()
+            if (after.isNotBlank()) blocks.add(MarkdownSegment(after))
+        } else {
+            blocks.add(MarkdownSegment(raw))
         }
-
-        val displayMathRegex = Regex("""(?s)(?<!\\)\$\$(.+?)(?<!\\)\$\$|(?<!\\)\\\[(.+?)(?<!\\)\\\]""")
-        var last = 0
-        for (m in displayMathRegex.findAll(p)) {
-            if (codeRanges.any { it.first <= m.range.first && m.range.last <= it.last }) continue
-            val before = p.substring(last, m.range.first).trim()
-            if (before.isNotBlank()) blocks.add(Prose(before))
-            val formula = (m.groupValues[1].ifEmpty { m.groupValues[2] }).trim()
-            if (formula.isNotEmpty()) blocks.add(LatexBlock(formula))
-            last = m.range.last + 1
-        }
-        val after = p.substring(last).trim()
-        if (after.isNotBlank()) blocks.add(Prose(after))
     }
 
     val lines = text.lines()
@@ -257,27 +314,41 @@ internal fun parseBlocks(text: String): List<Block> {
         val trimmed = line.trim()
         val imgMatch = STANDALONE_IMAGE_REGEX.matchEntire(trimmed)
         when {
-            imgMatch != null -> {
-                flushProse()
+            imgMatch != null && isLocalAttachmentTarget(imgMatch.groupValues[2].trim()) -> {
+                flushMd()
                 blocks.add(MediaEmbed(alt = imgMatch.groupValues[1].trim(), target = imgMatch.groupValues[2].trim()))
             }
             line.trimStart().startsWith("```") -> {
-                flushProse()
                 val lang = line.trimStart().removePrefix("```").trim()
                 val lowerLang = lang.lowercase()
                 val isLatex = lowerLang == "latex" || lowerLang == "math" || lowerLang == "tex"
                 val code = StringBuilder()
+                val fenceStart = i
                 i++
-                while (i < lines.size && !lines[i].trimStart().startsWith("```")) code.appendLine(lines[i++])
+                while (i < lines.size && !lines[i].trimStart().startsWith("```")) {
+                    code.appendLine(lines[i++])
+                }
                 val content = code.toString().trimEnd()
-                if (isLatex) {
-                    blocks.add(LatexBlock(content.trim()))
-                } else {
-                    blocks.add(Fence(content, language = lang))
+                val renderableKind = isRenderableCodeFence(lang, content)
+                when {
+                    isLatex -> {
+                        flushMd()
+                        blocks.add(LatexBlock(content.trim()))
+                    }
+                    renderableKind != null -> {
+                        flushMd()
+                        blocks.add(RenderableFence(content, renderableKind))
+                    }
+                    else -> {
+                        // Keep standard code fences inside MarkdownSegment for multiplatform-markdown-renderer
+                        for (k in fenceStart..i.coerceAtMost(lines.lastIndex)) {
+                            mdBuf.appendLine(lines[k])
+                        }
+                    }
                 }
             }
             trimmed.startsWith("$$") -> {
-                flushProse()
+                flushMd()
                 if (trimmed.length > 4 && trimmed.endsWith("$$")) {
                     val formula = trimmed.removePrefix("$$").removeSuffix("$$").trim()
                     if (formula.isNotEmpty()) blocks.add(LatexBlock(formula))
@@ -298,7 +369,7 @@ internal fun parseBlocks(text: String): List<Block> {
                 }
             }
             trimmed.startsWith("\\[") -> {
-                flushProse()
+                flushMd()
                 if (trimmed.length > 4 && trimmed.endsWith("\\]")) {
                     val formula = trimmed.removePrefix("\\[").removeSuffix("\\]").trim()
                     if (formula.isNotEmpty()) blocks.add(LatexBlock(formula))
@@ -318,16 +389,11 @@ internal fun parseBlocks(text: String): List<Block> {
                     if (formula.isNotEmpty()) blocks.add(LatexBlock(formula))
                 }
             }
-            line.startsWith("#") -> {
-                flushProse()
-                blocks.add(Heading(line.trimStart('#').trim()))
-            }
-            line.isBlank() -> flushProse()
-            else -> prose.appendLine(line.replace(Regex("^(\\s*)[-*] "), "$1• "))
+            else -> mdBuf.appendLine(line)
         }
         i++
     }
-    flushProse()
+    flushMd()
     return blocks
 }
 

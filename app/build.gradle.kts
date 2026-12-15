@@ -13,8 +13,8 @@ android {
         applicationId = "app.codexmobile"
         minSdk = 29
         targetSdk = 36
-        versionCode = 2
-        versionName = "0.2.0"
+        versionCode = 3
+        versionName = "0.2.1"
     }
 
     buildTypes {
@@ -52,6 +52,7 @@ dependencies {
     implementation(libs.okhttp)
     implementation(libs.latex.renderer)
     implementation(libs.latex.fonts.katex)
+    implementation(libs.markdown.renderer.m3)
 
     testImplementation(libs.junit)
     testImplementation(libs.okhttp.mockwebserver)

@@ -50,11 +50,16 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -163,17 +168,36 @@ fun SessionScreen(
     }
 
     val listState = rememberLazyListState()
+    var autoFollow by remember(threadId) { mutableStateOf(true) }
+    val scrollBreakConnection = remember {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                // User dragging downward (scrolling content UP toward older messages) disables auto-follow immediately.
+                if (source == NestedScrollSource.UserInput && available.y > 0.5f) {
+                    autoFollow = false
+                }
+                return Offset.Zero
+            }
+        }
+    }
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.isScrollInProgress to listState.canScrollForward }
+            .collect { (inProgress, canScrollDown) ->
+                if (!inProgress && !canScrollDown) {
+                    autoFollow = true
+                }
+            }
+    }
+
     val lastItemSignature = orderedItems.lastOrNull()?.let {
         "${it.id}:${it.text.length}:${it.commandOutput.length}:${it.reasoningSummary.length}"
     }.orEmpty()
 
-    LaunchedEffect(orderedItems.size, lastItemSignature) {
-        if (orderedItems.isEmpty()) return@LaunchedEffect
+    LaunchedEffect(orderedItems.size, lastItemSignature, autoFollow) {
+        if (!autoFollow || orderedItems.isEmpty() || listState.isScrollInProgress) return@LaunchedEffect
         val total = listState.layoutInfo.totalItemsCount
-        val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-        val nearBottom = total == 0 || lastVisible >= total - 3
-        if (nearBottom) {
-            listState.animateScrollToItem((total - 1).coerceAtLeast(0))
+        if (total > 0) {
+            listState.scrollToItem(total - 1, Int.MAX_VALUE / 2)
         }
     }
 
@@ -363,12 +387,15 @@ fun SessionScreen(
         }
 
         // Transcript list
-        LazyColumn(
-            state = listState,
-            modifier = Modifier.weight(1f).fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .nestedScroll(scrollBreakConnection),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
             if (orderedItems.isEmpty()) {
                 item(key = "session_empty") {
                     if (thread == null || !thread.loaded) {
@@ -425,6 +452,29 @@ fun SessionScreen(
                             fontSize = 12.5.sp,
                         )
                     }
+                }
+            }
+            }
+
+            if (!autoFollow && listState.canScrollForward) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 14.dp, bottom = 12.dp)
+                        .size(38.dp)
+                        .clip(CircleShape)
+                        .background(C.Surface2)
+                        .border(1.dp, C.BorderStrong, CircleShape)
+                        .clickable {
+                            autoFollow = true
+                            scope.launch {
+                                val total = listState.layoutInfo.totalItemsCount
+                                if (total > 0) listState.scrollToItem(total - 1, Int.MAX_VALUE / 2)
+                            }
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    CodexIcon(R.drawable.ic_chevron_down, tint = C.Text, size = 18.dp, contentDescription = "Scroll to bottom")
                 }
             }
         }
@@ -495,6 +545,7 @@ fun SessionScreen(
             onSend = {
                 if (sending) return@SessionComposerBar
                 sending = true
+                autoFollow = true
                 val promptToSend = prompt.trim()
                 val attsToSend = attachments
                 val skillsToSend = selectedSkills
