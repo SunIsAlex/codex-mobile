@@ -240,7 +240,7 @@ do_start() {
     args+=(--ws-auth capability-token --ws-token-file "$TOKEN_FILE")
   fi
 
-  setsid nohup "$codex_bin" "${args[@]}" >> "$LOG_FILE" 2>&1 </dev/null &
+  setsid nohup "$codex_bin" "${args[@]}" >> "$LOG_FILE" 2>&1 </dev/null 9>&- &
   local pid=$!
   echo "$pid" > "$PID_FILE"
   chmod 600 "$PID_FILE"
