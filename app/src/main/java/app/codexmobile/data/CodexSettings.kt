@@ -126,45 +126,93 @@ class CodexSettings(context: Context) {
         get() = prefs.getInt("terminal_font", 13)
         set(value) = prefs.edit().putInt("terminal_font", value.coerceIn(9, 22)).apply()
 
-    // --- Direct Chat (OpenAI /v1/responses) independent settings ---
+    // --- Direct Chat (OpenAI / OpenRouter) independent settings ---
 
-    /** OpenAI API key for Direct Chat mode, protected with Android Keystore AES-GCM (fresh IV). */
+    var directProvider: DirectProvider
+        get() = DirectProvider.fromKey(prefs.getString("direct_provider", DirectProvider.OPENAI.key))
+        set(value) = prefs.edit().putString("direct_provider", value.key).apply()
+
+    fun apiKeyFor(provider: DirectProvider): String {
+        val (encKey, plainKey) = if (provider == DirectProvider.OPENROUTER) {
+            "openrouter_api_key_enc" to "openrouter_api_key_plain"
+        } else {
+            "direct_api_key_enc" to "direct_api_key_plain"
+        }
+        val enc = prefs.getString(encKey, null)
+        if (!enc.isNullOrBlank()) {
+            val decrypted = decryptToken(enc)
+            if (decrypted != null) return decrypted
+        }
+        return prefs.getString(plainKey, "").orEmpty()
+    }
+
+    fun setApiKeyFor(provider: DirectProvider, value: String) {
+        val (encKey, plainKey) = if (provider == DirectProvider.OPENROUTER) {
+            "openrouter_api_key_enc" to "openrouter_api_key_plain"
+        } else {
+            "direct_api_key_enc" to "direct_api_key_plain"
+        }
+        val trimmed = value.trim()
+        val editor = prefs.edit()
+        if (trimmed.isEmpty()) {
+            editor.remove(encKey).remove(plainKey).apply()
+            return
+        }
+        val encrypted = encryptToken(trimmed)
+        if (encrypted != null) {
+            editor.putString(encKey, encrypted).remove(plainKey).apply()
+        } else {
+            editor.putString(plainKey, trimmed).remove(encKey).apply()
+        }
+    }
+
+    fun baseUrlFor(provider: DirectProvider): String {
+        val prefKey = if (provider == DirectProvider.OPENROUTER) "openrouter_base_url" else "direct_base_url"
+        return prefs.getString(prefKey, provider.defaultBaseUrl)?.trim().orEmpty()
+            .ifBlank { provider.defaultBaseUrl }
+    }
+
+    fun setBaseUrlFor(provider: DirectProvider, value: String) {
+        val prefKey = if (provider == DirectProvider.OPENROUTER) "openrouter_base_url" else "direct_base_url"
+        val clean = value.trim().trimEnd('/').ifBlank { provider.defaultBaseUrl }
+        prefs.edit().putString(prefKey, clean).apply()
+    }
+
+    fun defaultModelFor(provider: DirectProvider): String {
+        val prefKey = if (provider == DirectProvider.OPENROUTER) "openrouter_default_model" else "direct_default_model"
+        return prefs.getString(prefKey, provider.defaultModel)?.trim().orEmpty()
+            .ifBlank { provider.defaultModel }
+    }
+
+    fun setDefaultModelFor(provider: DirectProvider, value: String) {
+        val prefKey = if (provider == DirectProvider.OPENROUTER) "openrouter_default_model" else "direct_default_model"
+        prefs.edit().putString(prefKey, value.trim()).apply()
+    }
+
+    fun cachedModelsFor(provider: DirectProvider): List<String> {
+        val prefKey = if (provider == DirectProvider.OPENROUTER) "openrouter_cached_models" else "direct_cached_models"
+        val raw = prefs.getString(prefKey, "").orEmpty()
+        if (raw.isBlank()) return emptyList()
+        return raw.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
+    }
+
+    fun setCachedModelsFor(provider: DirectProvider, value: List<String>) {
+        val prefKey = if (provider == DirectProvider.OPENROUTER) "openrouter_cached_models" else "direct_cached_models"
+        prefs.edit().putString(prefKey, value.joinToString("\n")).apply()
+    }
+
+    /** Active Direct Chat API key (delegates to the currently selected provider). */
     var directApiKey: String
-        get() {
-            val enc = prefs.getString("direct_api_key_enc", null)
-            if (!enc.isNullOrBlank()) {
-                val decrypted = decryptToken(enc)
-                if (decrypted != null) return decrypted
-            }
-            return prefs.getString("direct_api_key_plain", "").orEmpty()
-        }
-        set(value) {
-            val trimmed = value.trim()
-            val editor = prefs.edit()
-            if (trimmed.isEmpty()) {
-                editor.remove("direct_api_key_enc").remove("direct_api_key_plain").apply()
-                return
-            }
-            val encrypted = encryptToken(trimmed)
-            if (encrypted != null) {
-                editor.putString("direct_api_key_enc", encrypted).remove("direct_api_key_plain").apply()
-            } else {
-                editor.putString("direct_api_key_plain", trimmed).remove("direct_api_key_enc").apply()
-            }
-        }
+        get() = apiKeyFor(directProvider)
+        set(value) = setApiKeyFor(directProvider, value)
 
     var directBaseUrl: String
-        get() = prefs.getString("direct_base_url", DEFAULT_DIRECT_BASE_URL)?.trim().orEmpty()
-            .ifBlank { DEFAULT_DIRECT_BASE_URL }
-        set(value) {
-            val clean = value.trim().trimEnd('/').ifBlank { DEFAULT_DIRECT_BASE_URL }
-            prefs.edit().putString("direct_base_url", clean).apply()
-        }
+        get() = baseUrlFor(directProvider)
+        set(value) = setBaseUrlFor(directProvider, value)
 
     var directDefaultModel: String
-        get() = prefs.getString("direct_default_model", DEFAULT_DIRECT_MODEL)?.trim().orEmpty()
-            .ifBlank { DEFAULT_DIRECT_MODEL }
-        set(value) = prefs.edit().putString("direct_default_model", value.trim()).apply()
+        get() = defaultModelFor(directProvider)
+        set(value) = setDefaultModelFor(directProvider, value)
 
     var directReasoningEffort: String
         get() = prefs.getString("direct_reasoning_effort", "low")?.trim().orEmpty()
@@ -179,20 +227,18 @@ class CodexSettings(context: Context) {
         set(value) = prefs.edit().putString("direct_system_prompt", value).apply()
 
     var directCachedModels: List<String>
-        get() {
-            val raw = prefs.getString("direct_cached_models", "").orEmpty()
-            if (raw.isBlank()) return emptyList()
-            return raw.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
-        }
-        set(value) = prefs.edit().putString("direct_cached_models", value.joinToString("\n")).apply()
+        get() = cachedModelsFor(directProvider)
+        set(value) = setCachedModelsFor(directProvider, value)
 
     var lastChatMode: String
         get() = prefs.getString("last_chat_mode", "agent") ?: "agent"
         set(value) = prefs.edit().putString("last_chat_mode", value).apply()
 
-    fun isDirectConfigured(): Boolean = directApiKey.isNotBlank() && directBaseUrl.isNotBlank()
+    fun isDirectConfigured(provider: DirectProvider = directProvider): Boolean =
+        apiKeyFor(provider).isNotBlank() && baseUrlFor(provider).isNotBlank()
 
-    fun directHost(): String = runCatching { URI(directBaseUrl).host?.lowercase().orEmpty() }.getOrDefault("")
+    fun directHost(provider: DirectProvider = directProvider): String =
+        runCatching { URI(baseUrlFor(provider)).host?.lowercase().orEmpty() }.getOrDefault("")
 
     val wsUrl: String
         get() = PairInput(host, port, scheme, authToken.ifBlank { null }).wsUrl

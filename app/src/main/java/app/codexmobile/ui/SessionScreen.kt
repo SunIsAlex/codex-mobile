@@ -135,7 +135,9 @@ fun SessionScreen(
     var selectedEffort by remember(threadId) {
         mutableStateOf(summary?.reasoningEffort?.ifBlank { null } ?: repo.settings.defaultReasoningEffort)
     }
-    var selectedApproval by remember(threadId) { mutableStateOf(repo.settings.defaultApprovalPolicy) }
+    var approvalOverride by remember(threadId) { mutableStateOf<String?>(null) }
+    val selectedApproval = approvalOverride ?: thread?.approvalPolicy ?: repo.settings.defaultApprovalPolicy
+    var sandboxOverride by remember(threadId) { mutableStateOf<String?>(null) }
     var sending by remember { mutableStateOf(false) }
 
     LaunchedEffect(summary?.model, summary?.reasoningEffort) {
@@ -539,7 +541,16 @@ fun SessionScreen(
             selectedEffort = selectedEffort,
             onSelectEffort = { selectedEffort = it },
             selectedApproval = selectedApproval,
-            onSelectApproval = { selectedApproval = it },
+            onSelectApproval = {
+                approvalOverride = it
+                if (isRunning) infoBanner = "Permission changes apply to the next turn."
+            },
+            localServer = repo.settings.isLocalLoopback(),
+            selectedSandbox = sandboxOverride ?: thread?.sandboxMode,
+            onSelectSandbox = {
+                sandboxOverride = it
+                if (isRunning) infoBanner = "Permission changes apply to the next turn."
+            },
             sending = sending,
             onInterrupt = { repo.interruptTurn(threadId) },
             onSend = {
@@ -550,19 +561,26 @@ fun SessionScreen(
                 val attsToSend = attachments
                 val skillsToSend = selectedSkills
                 val shouldSteer = isRunning
+                val requestedSandbox = sandboxOverride
+                val requestedApproval = selectedApproval
                 scope.launch {
                     val res = repo.sendTurn(
                         threadId = threadId,
                         prompt = promptToSend,
                         model = selectedModel,
                         effort = selectedEffort,
-                        approvalPolicy = selectedApproval,
+                        approvalPolicy = requestedApproval,
+                        sandboxOverride = requestedSandbox,
                         attachments = attsToSend,
                         selectedSkills = skillsToSend,
                         steer = shouldSteer,
                     )
                     sending = false
                     res.onSuccess {
+                        if (!shouldSteer) {
+                            if (sandboxOverride == requestedSandbox) sandboxOverride = null
+                            if (approvalOverride == requestedApproval) approvalOverride = null
+                        }
                         prompt = ""
                         attachments = emptyList()
                         selectedSkills = emptyList()
@@ -1591,6 +1609,9 @@ private fun SessionComposerBar(
     onSelectEffort: (String) -> Unit,
     selectedApproval: String,
     onSelectApproval: (String) -> Unit,
+    localServer: Boolean,
+    selectedSandbox: String?,
+    onSelectSandbox: (String) -> Unit,
     sending: Boolean,
     onInterrupt: () -> Unit,
     onSend: () -> Unit,
@@ -1618,6 +1639,7 @@ private fun SessionComposerBar(
             .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        SandboxWarning(localServer, selectedApproval, selectedSandbox)
         if (attachments.isNotEmpty() || selectedSkills.isNotEmpty()) {
             Row(
                 Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
@@ -1729,6 +1751,8 @@ private fun SessionComposerBar(
                     }
                 }
             }
+
+            SandboxPicker(selectedSandbox, onSelectSandbox)
 
             if (availableSkills.isNotEmpty()) {
                 Box {

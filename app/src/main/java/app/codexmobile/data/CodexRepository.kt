@@ -66,6 +66,9 @@ class CodexRepository(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val connectMutex = Mutex()
+    private val retry = ReconnectBackoff()
+    private var threadRefresh: Job? = null
+    @Volatile private var currentSearch: String? = null
     private var reconnectJob: Job? = null
     private var lastAutoReviveMs: Long = 0L
 
@@ -138,6 +141,7 @@ class CodexRepository(
 
     fun connectAsync(forceReconnect: Boolean = false) {
         reconnectJob?.cancel()
+        retry.reset()
         scope.launch {
             connectInternal(forceReconnect)
         }
@@ -145,6 +149,7 @@ class CodexRepository(
 
     fun disconnect() {
         reconnectJob?.cancel()
+        retry.reset()
         client.disconnect("user_disconnect")
         _state.update {
             it.copy(
@@ -175,6 +180,7 @@ class CodexRepository(
                 client.connect(settings.wsUrl, settings.authToken.ifBlank { null })
             }
             result.onSuccess { initObj ->
+                retry.reset()
                 _state.update {
                     it.copy(
                         connection = ConnectionStatus.Ready,
@@ -213,11 +219,12 @@ class CodexRepository(
         ServerLauncher.start(context, settings.port, pair = false, replace = false)
     }
 
-    private fun scheduleReconnect(attempt: Int = 0) {
+    @Synchronized
+    private fun scheduleReconnect() {
         reconnectJob?.cancel()
         reconnectJob = scope.launch {
-            val backoffMs = (1500L * (1 shl attempt.coerceAtMost(4))).coerceAtMost(20_000L)
-            delay(backoffMs)
+            delay(retry.delayMs)
+            retry.advance()
             if (!settings.isConfigured()) return@launch
             connectInternal(forceReconnect = true)
         }
@@ -259,8 +266,11 @@ class CodexRepository(
         refreshThreads()
     }
 
-    fun refreshThreads(searchTerm: String? = null) {
-        scope.launch {
+    @Synchronized
+    fun refreshThreads(searchTerm: String? = currentSearch) {
+        currentSearch = searchTerm
+        threadRefresh?.cancel()
+        threadRefresh = scope.launch {
             if (!client.isConnected) return@launch
             runCatching {
                 val activeParams = buildJsonObject {
@@ -273,13 +283,9 @@ class CodexRepository(
                     (it as? JsonObject)?.let { o -> CodexParser.parseThreadSummary(o, archived = false) }
                 }.orEmpty()
 
-                val archRes = client.call("thread/list", buildJsonObject {
-                    put("limit", 30)
-                    put("archived", true)
-                }) as? JsonObject
-                val archList = archRes?.arr("data")?.mapNotNull {
-                    (it as? JsonObject)?.let { o -> CodexParser.parseThreadSummary(o, archived = true) }
-                }.orEmpty()
+                val archList = archivedPages(searchTerm) { params ->
+                    client.call("thread/list", params) as? JsonObject
+                }.mapNotNull { CodexParser.parseThreadSummary(it, archived = true) }
 
                 _state.update { st ->
                     val mergedDetails = st.threadDetails.toMutableMap()
@@ -291,7 +297,10 @@ class CodexRepository(
                     }
                     st.copy(threads = activeList, archivedThreads = archList, threadDetails = mergedDetails)
                 }
-            }.onFailure { reportError("Failed to list threads: ${it.message}") }
+            }.onFailure {
+                if (it is kotlinx.coroutines.CancellationException) throw it
+                reportError("Failed to list threads: ${it.message}")
+            }
         }
     }
 
@@ -320,7 +329,7 @@ class CodexRepository(
                 buildJsonObject { put("threadId", threadId) },
             ) as? JsonObject
             resumeRes?.obj("thread")?.let { resumed ->
-                hydrated = CodexReducer.hydrateThread(_state.value.threadDetails[threadId], resumed, isArch)
+                hydrated = CodexReducer.hydrateThread(_state.value.threadDetails[threadId], resumed, isArch).withPermissions(resumeRes)
                 _state.update { st -> st.copy(threadDetails = st.threadDetails + (threadId to hydrated)) }
             }
         }
@@ -345,7 +354,7 @@ class CodexRepository(
         }
         val res = client.call("thread/start", startParams) as JsonObject
         val threadObj = res.obj("thread") ?: error("thread/start returned no thread")
-        val hydrated = CodexReducer.hydrateThread(null, threadObj, archived = false)
+        val hydrated = CodexReducer.hydrateThread(null, threadObj, archived = false).withPermissions(res)
         val threadId = hydrated.summary.id
         setWorkspaceCwd(cwd)
         _state.update { st ->
@@ -378,6 +387,7 @@ class CodexRepository(
         attachments: List<PendingAttachment> = emptyList(),
         selectedSkills: List<SkillInfo> = emptyList(),
         steer: Boolean = false,
+        sandboxOverride: String? = null,
     ): Result<Unit> = runCatching {
         val uploadedPaths = uploadAttachments(threadId, attachments)
         val inputArray = buildJsonArray {
@@ -424,13 +434,7 @@ class CodexRepository(
             }
             client.call("turn/steer", steerParams)
         } else {
-            val turnParams = buildJsonObject {
-                put("threadId", threadId)
-                put("input", inputArray)
-                if (model.isNotBlank()) put("model", model)
-                if (effort.isNotBlank()) put("effort", effort)
-                if (approvalPolicy.isNotBlank()) put("approvalPolicy", approvalPolicy)
-            }
+            val turnParams = turnStartParams(threadId, inputArray, model, effort, approvalPolicy, sandboxOverride)
             val res = client.call("turn/start", turnParams) as? JsonObject
             val turnObj = res?.obj("turn")
             if (turnObj != null) {
@@ -441,6 +445,8 @@ class CodexRepository(
                         threadDetails = st.threadDetails + (
                             threadId to ts.copy(
                                 activeTurnId = turn.id,
+                                sandboxMode = sandboxOverride ?: ts.sandboxMode,
+                                approvalPolicy = approvalPolicy.ifBlank { ts.approvalPolicy },
                                 summary = ts.summary.copy(statusType = "active"),
                             )
                         ),
@@ -851,4 +857,31 @@ class CodexRepository(
     private fun launchSafely(block: suspend () -> Unit) {
         scope.launch { runCatching { block() } }
     }
+}
+
+internal class ReconnectBackoff {
+    @Volatile var delayMs = 1500L
+        private set
+    fun advance() { delayMs = (delayMs * 2).coerceAtMost(20_000L) }
+    fun reset() { delayMs = 1500L }
+}
+
+internal suspend fun archivedPages(
+    searchTerm: String?,
+    fetch: suspend (JsonObject) -> JsonObject?,
+): List<JsonObject> {
+    val results = mutableListOf<JsonObject>()
+    val seen = mutableSetOf<String>()
+    var cursor: String? = null
+    do {
+        val page = fetch(buildJsonObject {
+            put("limit", 30)
+            put("archived", true)
+            if (!searchTerm.isNullOrBlank()) put("searchTerm", searchTerm)
+            cursor?.let { put("cursor", it) }
+        }) ?: break
+        page.arr("data")?.filterIsInstance<JsonObject>()?.let { results.addAll(it) }
+        cursor = page.str("nextCursor")
+    } while (!searchTerm.isNullOrBlank() && !cursor.isNullOrBlank() && seen.add(cursor))
+    return results
 }

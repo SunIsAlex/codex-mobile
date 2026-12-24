@@ -1,0 +1,15 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# Restricted sessions need an approval route on Android kernels without user namespaces.
+set -eu
+cd "$(dirname "$0")/.."
+if [[ ${1:-} == --check ]]; then
+    codex -s workspace-write -a on-request --version
+    if codex -s workspace-write -a on-request sandbox linux -- pwd; then
+        echo "Restricted execution works."
+    else
+        echo "Restricted execution unavailable. Use on-request approvals for individual commands." >&2
+        exit 1
+    fi
+    exit 0
+fi
+exec codex -s workspace-write -a on-request "$@"

@@ -6,6 +6,8 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
@@ -166,6 +168,8 @@ data class ThreadState(
     val tokenUsage: TokenUsageSummary? = null,
     val activeTurnId: String? = null,
     val loaded: Boolean = false,
+    val sandboxMode: String? = null,
+    val approvalPolicy: String? = null,
 ) {
     val orderedItems: List<ThreadItemData>
         get() = itemOrder.mapNotNull { itemsById[it] }
@@ -663,5 +667,41 @@ object CodexParser {
                 rawParams = params,
             )
         }
+    }
+}
+
+// Thread creation accepts a kebab-case preset. Turn overrides use a tagged object.
+private val sandboxTypes = mapOf(
+    "workspace-write" to "workspaceWrite",
+    "read-only" to "readOnly",
+    "danger-full-access" to "dangerFullAccess",
+)
+
+internal fun ThreadState.withPermissions(response: JsonObject): ThreadState {
+    val policy = (response["sandboxPolicy"] ?: response["sandbox"]) as? JsonObject
+    val type = (policy?.get("type") as? JsonPrimitive)?.contentOrNull
+    return copy(
+        sandboxMode = sandboxTypes.entries.firstOrNull { it.value == type }?.key,
+        approvalPolicy = (response["approvalPolicy"] as? JsonPrimitive)?.contentOrNull,
+    )
+}
+
+internal fun turnStartParams(
+    threadId: String,
+    input: JsonArray,
+    model: String,
+    effort: String,
+    approvalPolicy: String,
+    sandboxOverride: String?,
+) = buildJsonObject {
+    put("threadId", threadId)
+    put("input", input)
+    if (model.isNotBlank()) put("model", model)
+    if (effort.isNotBlank()) put("effort", effort)
+    if (approvalPolicy.isNotBlank()) put("approvalPolicy", approvalPolicy)
+    // Omit unchanged policies so custom roots and network restrictions survive.
+    if (sandboxOverride != null) {
+        val type = sandboxTypes.getValue(sandboxOverride)
+        put("sandboxPolicy", buildJsonObject { put("type", type) })
     }
 }

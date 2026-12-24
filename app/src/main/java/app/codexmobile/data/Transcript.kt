@@ -152,6 +152,7 @@ object CodexReducer {
 
     fun applyNotification(state: ThreadState, method: String, params: JsonObject): ThreadState {
         return when (method) {
+            "thread/settings/updated" -> params.obj("threadSettings")?.let { state.withPermissions(it) } ?: state
             "turn/started" -> {
                 val turnObj = params.obj("turn")
                 val turn = turnObj?.let { CodexParser.parseTurn(it) }

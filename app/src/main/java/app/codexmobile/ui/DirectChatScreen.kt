@@ -108,7 +108,7 @@ fun DirectChatScreen(
         else rawEffort?.takeIf { it in caps.supportedEfforts } ?: caps.supportedEfforts.firstOrNull()
     }
     val isStreaming = state.isStreamingChat(chatId)
-    val isConfigured = directRepo.settings.isDirectConfigured()
+    val isConfigured = directRepo.settings.isDirectConfigured(state.provider)
 
     var overflowExpanded by remember { mutableStateOf(false) }
     var modelMenuExpanded by remember { mutableStateOf(false) }
@@ -288,6 +288,18 @@ fun DirectChatScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Chip(
+                        text = "API: ${state.provider.label}",
+                        onClick = {
+                            val next = directRepo.toggleProvider()
+                            selectModel(directRepo.settings.defaultModelFor(next))
+                        },
+                        icon = R.drawable.ic_refresh,
+                        on = true,
+                    )
+                }
+
                 Box {
                     Chip(
                         text = currentModel,
@@ -374,7 +386,7 @@ fun DirectChatScreen(
 
         if (!isConfigured) {
             StatusBanner(
-                text = "OpenAI API key is not configured for Direct Chat.",
+                text = "${state.provider.label} API key is not configured for Direct Chat.",
                 tone = BannerTone.Warning,
                 actionLabel = "Open Settings",
                 onClick = onOpenSettings,
@@ -433,6 +445,7 @@ fun DirectChatScreen(
                             DirectAssistantBlock(
                                 msg = msg,
                                 isAnyStreaming = state.isStreaming,
+                                canRegenerate = msg.id == messages.lastOrNull()?.id,
                                 onOpenArtifact = { viewingArtifact = it },
                                 onRegenerate = {
                                     autoFollow = true
@@ -714,6 +727,7 @@ private fun DirectAssistantBlock(
     msg: DirectMessage,
     isAnyStreaming: Boolean,
     onOpenArtifact: (ArtifactTarget) -> Unit,
+    canRegenerate: Boolean,
     onRegenerate: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -846,7 +860,7 @@ private fun DirectAssistantBlock(
                     )
                 }
 
-                Row(
+                if (canRegenerate) Row(
                     Modifier
                         .clip(RoundedCornerShape(8.dp))
                         .background(C.Surface)

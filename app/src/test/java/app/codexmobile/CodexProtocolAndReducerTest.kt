@@ -9,6 +9,9 @@ import app.codexmobile.data.InteractionKind
 import app.codexmobile.data.ThreadState
 import app.codexmobile.data.ThreadSummary
 import app.codexmobile.data.codexJson
+import app.codexmobile.data.turnStartParams
+import app.codexmobile.data.withPermissions
+import kotlinx.serialization.json.JsonArray
 import app.codexmobile.ui.ArtifactKind
 import app.codexmobile.ui.LatexBlock
 import app.codexmobile.ui.MarkdownSegment
@@ -29,6 +32,37 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CodexProtocolAndReducerTest {
+    @Test
+    fun neverDoesNotGrantAccessAndExplicitSandboxUsesTurnSchema() {
+        fun params(mode: String?) = turnStartParams("t1", JsonArray(emptyList()), "", "", "never", mode)
+        assertFalse("sandboxPolicy" in params(null))
+        for ((mode, type) in mapOf(
+            "workspace-write" to "workspaceWrite",
+            "danger-full-access" to "dangerFullAccess",
+            "read-only" to "readOnly",
+        )) {
+            val payload = params(mode)
+            assertEquals(JsonPrimitive("never"), payload["approvalPolicy"])
+            assertEquals(JsonObject(mapOf("type" to JsonPrimitive(type))), payload["sandboxPolicy"])
+            assertFalse("sandbox" in payload)
+        }
+    }
+
+    @Test
+    fun resumedThreadUsesServerPermissionsAndTracksUpdates() {
+        val state = ThreadState(ThreadSummary(id = "t1", title = "", preview = "", cwd = "/home"))
+        val resumed = state.withPermissions(codexJson.parseToJsonElement(
+            """{"approvalPolicy":"never","sandbox":{"type":"workspaceWrite"}}""",
+        ).jsonObject)
+        assertEquals("never", resumed.approvalPolicy)
+        assertEquals("workspace-write", resumed.sandboxMode)
+        val updated = CodexReducer.applyNotification(resumed, "thread/settings/updated", codexJson.parseToJsonElement(
+            """{"threadSettings":{"approvalPolicy":"on-request","sandboxPolicy":{"type":"readOnly"}}}""",
+        ).jsonObject)
+        assertEquals("read-only", updated.sandboxMode)
+        assertEquals("on-request", updated.approvalPolicy)
+    }
+
 
     @Test
     fun parsePairingDeepLinksAndUrls() {

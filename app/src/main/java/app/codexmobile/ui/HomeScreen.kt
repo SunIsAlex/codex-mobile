@@ -90,7 +90,6 @@ fun HomeScreen(
     var chatMode by remember { mutableStateOf(ChatMode.fromKey(repo.settings.lastChatMode)) }
     var showArchived by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
-    var hasSearched by remember { mutableStateOf(false) }
     var showFolderDialog by remember { mutableStateOf(false) }
     var pendingDeleteThread by remember { mutableStateOf<ThreadSummary?>(null) }
     var pendingDeleteDirect by remember { mutableStateOf<DirectChatSummary?>(null) }
@@ -102,6 +101,10 @@ fun HomeScreen(
     var directEffort by remember { mutableStateOf(repo.settings.directReasoningEffort.ifBlank { "low" }) }
     var directSending by remember { mutableStateOf(false) }
     var directSearch by remember { mutableStateOf("") }
+
+    LaunchedEffect(directState.provider) {
+        directModel = repo.settings.defaultModelFor(directState.provider)
+    }
 
     // New task composer state
     var prompt by remember { mutableStateOf("") }
@@ -124,8 +127,6 @@ fun HomeScreen(
 
     // Debounced server-side thread search
     LaunchedEffect(searchQuery, state.connection) {
-        if (!hasSearched && searchQuery.isEmpty()) return@LaunchedEffect
-        hasSearched = true
         if (state.connection != ConnectionStatus.Ready) return@LaunchedEffect
         delay(300)
         repo.refreshThreads(searchQuery.trim().ifBlank { null })
@@ -214,10 +215,12 @@ fun HomeScreen(
                 if (chatMode == ChatMode.AGENT) {
                     ConnectionPill(state.connection)
                 } else {
+                    val activeProvider = directState.provider
+                    val providerConfigured = repo.settings.isDirectConfigured(activeProvider)
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                        StatusDot(if (repo.settings.isDirectConfigured()) C.Green else C.Amber, size = 7.dp)
+                        StatusDot(if (providerConfigured) C.Green else C.Amber, size = 7.dp)
                         Text(
-                            text = if (repo.settings.isDirectConfigured()) "Direct API · Low token" else "Direct API · Setup key",
+                            text = if (providerConfigured) "${activeProvider.label} API · Low token" else "${activeProvider.label} API · Setup key",
                             color = C.Muted,
                             fontSize = 11.5.sp,
                             maxLines = 1,
@@ -484,6 +487,7 @@ fun HomeScreen(
                 selectedApproval = pol
                 repo.settings.defaultApprovalPolicy = pol
             },
+            localServer = repo.settings.isLocalLoopback(),
             selectedSandbox = selectedSandbox,
             onSelectSandbox = { sb ->
                 selectedSandbox = sb
@@ -835,6 +839,7 @@ private fun NewTaskComposerCard(
     onSelectEffort: (String) -> Unit,
     selectedApproval: String,
     onSelectApproval: (String) -> Unit,
+    localServer: Boolean,
     selectedSandbox: String,
     onSelectSandbox: (String) -> Unit,
     sending: Boolean,
@@ -843,7 +848,6 @@ private fun NewTaskComposerCard(
     var modelMenu by remember { mutableStateOf(false) }
     var effortMenu by remember { mutableStateOf(false) }
     var approvalMenu by remember { mutableStateOf(false) }
-    var sandboxMenu by remember { mutableStateOf(false) }
     var skillMenu by remember { mutableStateOf(false) }
 
     val currentModelInfo = availableModels.firstOrNull { it.model == selectedModel || it.id == selectedModel }
@@ -887,6 +891,8 @@ private fun NewTaskComposerCard(
                 }
             }
         }
+
+        SandboxWarning(localServer, selectedApproval, selectedSandbox)
 
         // Model / effort / approval / sandbox / skill chips
         Row(
@@ -985,34 +991,7 @@ private fun NewTaskComposerCard(
                 }
             }
 
-            Box {
-                Chip(
-                    text = permissionPresetLabel(selectedSandbox),
-                    onClick = { sandboxMenu = true },
-                    warn = selectedSandbox == "danger-full-access",
-                )
-                DropdownMenu(
-                    expanded = sandboxMenu,
-                    onDismissRequest = { sandboxMenu = false },
-                    containerColor = C.Surface,
-                ) {
-                    for (sb in SANDBOX_MODES) {
-                        DropdownMenuItem(
-                            text = {
-                                Text(
-                                    permissionPresetLabel(sb),
-                                    color = if (sb == selectedSandbox) C.AccentText else C.Text,
-                                    fontWeight = if (sb == selectedSandbox) FontWeight.SemiBold else FontWeight.Normal,
-                                )
-                            },
-                            onClick = {
-                                onSelectSandbox(sb)
-                                sandboxMenu = false
-                            },
-                        )
-                    }
-                }
-            }
+            SandboxPicker(selectedSandbox, onSelectSandbox)
 
             if (availableSkills.isNotEmpty()) {
                 Box {
@@ -1163,7 +1142,7 @@ private fun DirectHomeContent(
     onSend: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val configured = directRepo.settings.isDirectConfigured()
+    val configured = directRepo.settings.isDirectConfigured(directState.provider)
     val caps = remember(selectedModel) { DirectModelCatalog.capabilitiesFor(selectedModel) }
     var modelMenuExpanded by remember { mutableStateOf(false) }
     var effortMenuExpanded by remember { mutableStateOf(false) }
@@ -1181,7 +1160,7 @@ private fun DirectHomeContent(
     Column(modifier.fillMaxWidth()) {
         if (!configured) {
             StatusBanner(
-                text = "Set your OpenAI API key to chat directly (~20 tokens overhead, no Termux server needed).",
+                text = "Set your ${directState.provider.label} API key to chat directly (no Termux server needed).",
                 tone = BannerTone.Warning,
                 trailingLabel = "Setup",
                 onClick = onOpenSettings,
@@ -1283,6 +1262,16 @@ private fun DirectHomeContent(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                Chip(
+                    text = "API: ${directState.provider.label}",
+                    onClick = {
+                        val next = directRepo.toggleProvider()
+                        onSelectModel(directRepo.settings.defaultModelFor(next))
+                    },
+                    icon = R.drawable.ic_refresh,
+                    on = true,
+                )
+
                 Box {
                     Chip(
                         text = selectedModel.ifBlank { "Model" },
@@ -1469,6 +1458,50 @@ private fun DirectChatCard(
             label = "Delete chat",
             onClick = onDelete,
             tint = C.Faint,
+        )
+    }
+}
+
+@Composable
+internal fun SandboxPicker(selectedSandbox: String?, onSelectSandbox: (String) -> Unit) {
+    var sandboxMenu by remember { mutableStateOf(false) }
+    Box {
+        Chip(
+            text = selectedSandbox?.let { permissionPresetLabel(it) } ?: "Server sandbox",
+            onClick = { sandboxMenu = true },
+            warn = selectedSandbox == "danger-full-access",
+        )
+        DropdownMenu(
+            expanded = sandboxMenu,
+            onDismissRequest = { sandboxMenu = false },
+            containerColor = C.Surface,
+        ) {
+            for (sb in SANDBOX_MODES) {
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            permissionPresetLabel(sb),
+                            color = if (sb == selectedSandbox) C.AccentText else C.Text,
+                            fontWeight = if (sb == selectedSandbox) FontWeight.SemiBold else FontWeight.Normal,
+                        )
+                    },
+                    onClick = {
+                        onSelectSandbox(sb)
+                        sandboxMenu = false
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun SandboxWarning(localServer: Boolean, approval: String, sandbox: String?) {
+    if (localServer && approval == "never" && sandbox in listOf("workspace-write", "read-only")) {
+        Text(
+            "Never blocks approval prompts. If Termux cannot start the sandbox, use On request to approve commands.",
+            color = C.Amber,
+            fontSize = 12.sp,
         )
     }
 }

@@ -1,5 +1,6 @@
 package app.codexmobile
 
+import app.codexmobile.data.beforeRegeneration
 import app.codexmobile.data.DirectChatStore
 import app.codexmobile.data.DirectConversation
 import app.codexmobile.data.DirectEvent
@@ -7,9 +8,17 @@ import app.codexmobile.data.DirectHistoryImage
 import app.codexmobile.data.DirectHistoryTurn
 import app.codexmobile.data.DirectMessage
 import app.codexmobile.data.DirectMessageStatus
+import app.codexmobile.data.DirectProvider
 import app.codexmobile.data.DirectRequest
 import app.codexmobile.data.OkHttpDirectChatClient
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
+import okhttp3.mockwebserver.SocketPolicy
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -190,6 +199,9 @@ class DirectChatClientAndStoreTest {
         assertEquals(1, list.size)
         assertEquals("Crash test", list[0].title)
 
+        val live = store.load("c1", recoverInterrupted = false)
+        assertEquals(DirectMessageStatus.STREAMING, live!!.messages.last().status)
+
         // Loading recovers stale STREAMING as INTERRUPTED
         val loaded = store.load("c1")
         assertNotNull(loaded)
@@ -200,5 +212,94 @@ class DirectChatClientAndStoreTest {
         assertNull(store.load("c1"))
         assertFalse(File(att.localPath).exists())
         assertTrue(store.list().isEmpty())
+    }
+
+    @Test
+    fun regenerationOnlyTargetsTheLastAnswerAndLeavesOriginalIntact() {
+        val history = listOf(
+            DirectMessage(id = "u1", role = "user", text = "first"),
+            DirectMessage(id = "a1", role = "assistant", text = "one"),
+            DirectMessage(id = "u2", role = "user", text = "second"),
+            DirectMessage(id = "a2", role = "assistant", text = "two"),
+        )
+        val chat = DirectConversation(id = "chat", title = "test", model = "model", messages = history)
+        assertNull(chat.beforeRegeneration("a1"))
+        assertNull(chat.beforeRegeneration("u2"))
+        assertEquals(history.take(3), chat.beforeRegeneration("a2")?.messages)
+        assertEquals(4, chat.messages.size)
+    }
+
+    private fun streamRequest() = DirectRequest(
+        server.url("/v1").toString(), "test", "gpt-4o-mini", listOf(DirectHistoryTurn("user", "Hi")),
+    )
+
+    @Test
+    fun burstPreservesAllDeltasWithSlowConsumer() = runBlocking {
+        val body = buildString {
+            repeat(400) {
+                append("data: {\"type\":\"response.output_text.delta\",\"delta\":\"$it\"}\n\n")
+            }
+            append("data: {\"type\":\"response.completed\",\"response\":{}}\n\n")
+        }
+        server.enqueue(MockResponse().setBody(body))
+        val events = OkHttpDirectChatClient().stream(streamRequest()).onEach { delay(1) }.toList()
+        assertEquals((0 until 400).map { it.toString() }, events.filterIsInstance<DirectEvent.TextDelta>().map { it.delta })
+        assertTrue(events.last() is DirectEvent.Completed)
+    }
+
+    @Test
+    fun cancellationUnblocksStalledHttpRequest() = runBlocking {
+        server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+        val http = okhttp3.OkHttpClient.Builder().readTimeout(8, TimeUnit.SECONDS).build()
+        val job = launch(kotlinx.coroutines.Dispatchers.IO) {
+            OkHttpDirectChatClient(http).stream(streamRequest()).toList()
+        }
+        assertNotNull(server.takeRequest(4, TimeUnit.SECONDS))
+        withTimeout(3000) { job.cancelAndJoin() }
+        assertEquals(0, http.dispatcher.runningCallsCount())
+    }
+
+    @Test
+    fun openRouterChatCompletionsStreamAndHeadersWork() = runBlocking {
+        val sseBody = buildString {
+            append(": OPENROUTER PROCESSING\n\n")
+            append("data: {\"choices\":[{\"delta\":{\"reasoning\":\"Checking...\"}}]}\n\n")
+            append("data: {\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\n")
+            append("data: {\"choices\":[{\"delta\":{\"content\":\"OpenRouter!\"}}]}\n\n")
+            append("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":42,\"completion_tokens\":18,\"prompt_tokens_details\":{\"cached_tokens\":10},\"completion_tokens_details\":{\"reasoning_tokens\":5}}}\n\n")
+            append("data: [DONE]\n\n")
+        }
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "text/event-stream")
+                .setBody(sseBody),
+        )
+
+        val client = OkHttpDirectChatClient()
+        val req = DirectRequest(
+            baseUrl = server.url("/api/v1").toString().trimEnd('/'),
+            apiKey = "sk-or-v1-test",
+            model = "anthropic/claude-sonnet-4.5",
+            history = listOf(DirectHistoryTurn("user", "Hi")),
+            provider = DirectProvider.OPENROUTER,
+        )
+
+        val events = client.stream(req).toList()
+        val recorded = server.takeRequest()
+        assertEquals("/api/v1/chat/completions", recorded.path)
+        assertEquals("Bearer sk-or-v1-test", recorded.getHeader("Authorization"))
+        assertEquals("Codex Mobile", recorded.getHeader("X-Title"))
+
+        val text = events.filterIsInstance<DirectEvent.TextDelta>().joinToString("") { it.delta }
+        val reason = events.filterIsInstance<DirectEvent.ReasoningDelta>().joinToString("") { it.delta }
+        val completed = events.filterIsInstance<DirectEvent.Completed>().single()
+        assertEquals("Hello OpenRouter!", text)
+        assertEquals("Checking...", reason)
+        assertNotNull(completed.usage)
+        assertEquals(42L, completed.usage!!.input)
+        assertEquals(18L, completed.usage!!.output)
+        assertEquals(10L, completed.usage!!.cached)
+        assertEquals(5L, completed.usage!!.reasoning)
     }
 }

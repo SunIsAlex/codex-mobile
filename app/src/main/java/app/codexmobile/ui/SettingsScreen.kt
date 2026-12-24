@@ -60,6 +60,7 @@ import app.codexmobile.data.CodexRepository
 import app.codexmobile.data.CodexSettings
 import app.codexmobile.data.ConnectionStatus
 import app.codexmobile.data.DirectChatRepository
+import app.codexmobile.data.DirectProvider
 import app.codexmobile.data.ModelInfo
 import app.codexmobile.data.ServerLauncher
 import kotlinx.coroutines.delay
@@ -81,10 +82,11 @@ fun SettingsScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
 
-    var directApiKey by remember { mutableStateOf(settings.directApiKey) }
+    var directProvider by remember { mutableStateOf(settings.directProvider) }
+    var directApiKey by remember { mutableStateOf(settings.apiKeyFor(directProvider)) }
     var showDirectKey by remember { mutableStateOf(false) }
-    var directBaseUrl by remember { mutableStateOf(settings.directBaseUrl) }
-    var directDefaultModel by remember { mutableStateOf(settings.directDefaultModel) }
+    var directBaseUrl by remember { mutableStateOf(settings.baseUrlFor(directProvider)) }
+    var directDefaultModel by remember { mutableStateOf(settings.defaultModelFor(directProvider)) }
     var directReasoningEffort by remember { mutableStateOf(settings.directReasoningEffort.ifBlank { "low" }) }
     var directReasoningSummary by remember { mutableStateOf(settings.directReasoningSummary) }
     var directSystemPrompt by remember { mutableStateOf(settings.directSystemPrompt) }
@@ -94,6 +96,18 @@ fun SettingsScreen(
     var showClearDirectChatsDialog by remember { mutableStateOf(false) }
     var pendingHostChange by remember { mutableStateOf<Triple<String, String, Boolean>?>(null) }
 
+    fun switchDirectProvider(next: DirectProvider) {
+        if (next == directProvider) return
+        directProvider = next
+        directRepo.setProvider(next)
+        directApiKey = settings.apiKeyFor(next)
+        directBaseUrl = settings.baseUrlFor(next)
+        directDefaultModel = settings.defaultModelFor(next)
+        directTestFeedback = null
+        directSavedFeedback = false
+        showDirectKey = false
+    }
+
     LaunchedEffect(directSavedFeedback) {
         if (directSavedFeedback) {
             delay(1800)
@@ -102,7 +116,7 @@ fun SettingsScreen(
     }
 
     fun cleanDirectBaseUrl(): String =
-        directBaseUrl.trim().trimEnd('/').ifBlank { CodexSettings.DEFAULT_DIRECT_BASE_URL }
+        directBaseUrl.trim().trimEnd('/').ifBlank { directProvider.defaultBaseUrl }
 
     fun extractHost(url: String): String =
         runCatching { URI(url).host?.lowercase().orEmpty() }.getOrDefault("")
@@ -110,9 +124,9 @@ fun SettingsScreen(
     fun runFetchModels(baseUrl: String, apiKey: String) {
         directTestFeedback = null
         scope.launch {
-            directRepo.fetchModels(baseUrl, apiKey)
+            directRepo.fetchModels(baseUrl, apiKey, directProvider)
                 .onSuccess { loaded ->
-                    directTestFeedback = true to "Loaded ${loaded.size} models"
+                    directTestFeedback = true to "Loaded ${loaded.size} ${directProvider.label} models"
                 }
                 .onFailure { err ->
                     directTestFeedback = false to (err.message ?: "Failed to fetch models")
@@ -123,27 +137,27 @@ fun SettingsScreen(
     fun applyDirectCredentials(clearKey: Boolean, fetchAfter: Boolean) {
         val cleanUrl = cleanDirectBaseUrl()
         directBaseUrl = cleanUrl
-        settings.directBaseUrl = cleanUrl
+        settings.setBaseUrlFor(directProvider, cleanUrl)
         if (clearKey) {
             directApiKey = ""
-            settings.directApiKey = ""
+            settings.setApiKeyFor(directProvider, "")
             directTestFeedback = null
         } else {
             val cleanKey = directApiKey.trim()
             directApiKey = cleanKey
-            settings.directApiKey = cleanKey
+            settings.setApiKeyFor(directProvider, cleanKey)
         }
         directSavedFeedback = true
-        if (fetchAfter && settings.directApiKey.isNotBlank()) {
-            runFetchModels(cleanUrl, settings.directApiKey)
+        if (fetchAfter && settings.apiKeyFor(directProvider).isNotBlank()) {
+            runFetchModels(cleanUrl, settings.apiKeyFor(directProvider))
         }
     }
 
     fun saveOrConfirmHostChange(fetchAfter: Boolean) {
         val cleanUrl = cleanDirectBaseUrl()
-        val oldHost = settings.directHost()
+        val oldHost = settings.directHost(directProvider)
         val newHost = extractHost(cleanUrl)
-        val hasSavedKey = settings.directApiKey.isNotBlank()
+        val hasSavedKey = settings.apiKeyFor(directProvider).isNotBlank()
         if (oldHost.isNotBlank() && newHost.isNotBlank() && newHost != oldHost && hasSavedKey) {
             pendingHostChange = Triple(cleanUrl, newHost, fetchAfter)
         } else {
@@ -239,14 +253,34 @@ fun SettingsScreen(
             )
 
             Section("Direct Chat (Low-Token API)") {
+                Segmented(
+                    options = listOf(
+                        DirectProvider.OPENAI to "OpenAI API",
+                        DirectProvider.OPENROUTER to "OpenRouter API",
+                    ),
+                    selected = directProvider,
+                    onSelect = { switchDirectProvider(it) },
+                )
+
+                Text(
+                    text = if (directProvider == DirectProvider.OPENROUTER) {
+                        "Uses OpenRouter Chat Completions SSE (supports Claude, Gemini, DeepSeek, GPT, Grok, etc.)."
+                    } else {
+                        "Uses OpenAI Responses SSE API directly with minimal token overhead."
+                    },
+                    color = C.Muted,
+                    fontSize = 12.sp,
+                    lineHeight = 16.sp,
+                )
+
                 Field(
-                    label = "OpenAI API key",
+                    label = "${directProvider.label} API key",
                     value = directApiKey,
                     onValueChange = {
                         directApiKey = it
                         directTestFeedback = null
                     },
-                    placeholder = "sk-...",
+                    placeholder = if (directProvider == DirectProvider.OPENROUTER) "sk-or-v1-..." else "sk-...",
                     secret = !showDirectKey,
                 )
 
@@ -257,7 +291,7 @@ fun SettingsScreen(
                         directBaseUrl = it
                         directTestFeedback = null
                     },
-                    placeholder = CodexSettings.DEFAULT_DIRECT_BASE_URL,
+                    placeholder = directProvider.defaultBaseUrl,
                     keyboard = KeyboardType.Uri,
                 )
 
@@ -688,7 +722,7 @@ fun SettingsScreen(
                 }
 
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("Sandbox", color = C.Muted, fontSize = 12.5.sp)
+                    Text("Sandbox for new threads", color = C.Muted, fontSize = 12.5.sp)
                     Segmented(
                         options = listOf(
                             "read-only" to "Read only",

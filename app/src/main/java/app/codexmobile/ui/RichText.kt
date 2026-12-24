@@ -54,6 +54,8 @@ import com.hrm.latex.renderer.model.LatexTheme
 import com.mikepenz.markdown.m3.Markdown
 import com.mikepenz.markdown.m3.markdownColor
 import com.mikepenz.markdown.m3.markdownTypography
+import com.mikepenz.markdown.model.markdownAnimations
+import com.mikepenz.markdown.model.rememberMarkdownState
 import kotlinx.coroutines.delay
 
 internal sealed interface Block
@@ -198,8 +200,15 @@ fun RichText(
                                 lineHeight = 22.sp,
                             )
                         } else {
-                            Markdown(
+                            // Keep the last parsed frame visible while the next chunk parses.
+                            // Animating each line wrap also fights the chat's follow-scroll.
+                            val markdownState = rememberMarkdownState(
                                 content = block.markdown,
+                                retainState = true,
+                            )
+                            Markdown(
+                                markdownState = markdownState,
+                                animations = markdownAnimations(animateTextSize = { this }),
                                 colors = mdColors,
                                 typography = mdTypography,
                                 modifier = Modifier.fillMaxWidth(),
@@ -328,6 +337,12 @@ internal fun parseBlocks(text: String): List<Block> {
                 while (i < lines.size && !lines[i].trimStart().startsWith("```")) {
                     code.appendLine(lines[i++])
                 }
+                // Incomplete previews reload their WebView or math layout on every token.
+                // Stream the source as Markdown until the closing fence arrives.
+                if (i == lines.size) {
+                    for (k in fenceStart until i) mdBuf.appendLine(lines[k])
+                    break
+                }
                 val content = code.toString().trimEnd()
                 val renderableKind = isRenderableCodeFence(lang, content)
                 when {
@@ -341,7 +356,7 @@ internal fun parseBlocks(text: String): List<Block> {
                     }
                     else -> {
                         // Keep standard code fences inside MarkdownSegment for multiplatform-markdown-renderer
-                        for (k in fenceStart..i.coerceAtMost(lines.lastIndex)) {
+                        for (k in fenceStart..i) {
                             mdBuf.appendLine(lines[k])
                         }
                     }

@@ -12,6 +12,33 @@ enum class ChatMode(val key: String) {
     }
 }
 
+enum class DirectProvider(
+    val key: String,
+    val label: String,
+    val defaultBaseUrl: String,
+    val defaultModel: String,
+) {
+    OPENAI(
+        key = "openai",
+        label = "OpenAI",
+        defaultBaseUrl = "https://api.openai.com/v1",
+        defaultModel = "gpt-6-luna",
+    ),
+    OPENROUTER(
+        key = "openrouter",
+        label = "OpenRouter",
+        defaultBaseUrl = "https://openrouter.ai/api/v1",
+        defaultModel = "openai/gpt-5.4-mini",
+    );
+
+    fun toggled(): DirectProvider = if (this == OPENAI) OPENROUTER else OPENAI
+
+    companion object {
+        fun fromKey(raw: String?): DirectProvider =
+            if (raw.equals("openrouter", ignoreCase = true)) OPENROUTER else OPENAI
+    }
+}
+
 @Serializable
 data class DirectUsage(
     val input: Long = 0L,
@@ -126,16 +153,38 @@ object DirectModelCatalog {
         "gpt-4o-mini",
     )
 
+    val OPENROUTER_FALLBACK_MODELS = listOf(
+        "openai/gpt-5.4-mini",
+        "openai/gpt-4o-mini",
+        "anthropic/claude-sonnet-4.5",
+        "anthropic/claude-opus-4.5",
+        "google/gemini-2.5-pro",
+        "google/gemini-2.5-flash",
+        "deepseek/deepseek-r1",
+        "deepseek/deepseek-chat-v3-0324",
+        "x-ai/grok-4",
+    )
+
+    fun fallbackModelsFor(provider: DirectProvider): List<String> =
+        if (provider == DirectProvider.OPENROUTER) OPENROUTER_FALLBACK_MODELS else FALLBACK_MODELS
+
     fun capabilitiesFor(modelId: String): DirectModelCapabilities {
-        val m = modelId.trim().lowercase()
+        val raw = modelId.trim().lowercase()
+        val m = raw.substringAfter('/')
         val isReasoning = m.startsWith("gpt-6") ||
             m.startsWith("gpt-5") ||
             m.startsWith("o1") ||
             m.startsWith("o3") ||
-            m.startsWith("o4")
+            m.startsWith("o4") ||
+            m.contains("deepseek-r1") ||
+            m.contains("thinking") ||
+            m.contains("claude-sonnet-4") ||
+            m.contains("claude-opus-4") ||
+            m.contains("gemini-2.5") ||
+            m.contains("gemini-3") ||
+            m.contains("grok-4")
         val efforts = when {
             m.startsWith("gpt-6") -> listOf("low", "medium", "high", "xhigh", "max")
-            m.startsWith("gpt-5") -> listOf("low", "medium", "high")
             isReasoning -> listOf("low", "medium", "high")
             else -> emptyList()
         }
@@ -148,22 +197,30 @@ object DirectModelCatalog {
         )
     }
 
-    /** Filters out non-chat models (embeddings, whisper, tts, image-only, moderation, realtime) from /v1/models. */
-    fun filterChatModels(rawIds: List<String>): List<String> {
+    /** Filters out non-chat models (embeddings, whisper, tts, image-only, moderation, realtime) from /models. */
+    fun filterChatModels(rawIds: List<String>, provider: DirectProvider = DirectProvider.OPENAI): List<String> {
         val skipTokens = listOf(
             "embedding", "whisper", "tts", "transcribe", "moderation",
             "realtime", "gpt-live", "gpt-audio", "gpt-image", "dall-e", "sora",
         )
-        return rawIds
+        val filtered = rawIds
             .map { it.trim() }
             .filter { id -> id.isNotEmpty() && skipTokens.none { id.lowercase().contains(it) } }
             .distinct()
-            .sortedWith(
+        return if (provider == DirectProvider.OPENROUTER) {
+            filtered.sortedWith(
+                compareByDescending<String> {
+                    it.startsWith("openai/") || it.startsWith("anthropic/") || it.startsWith("google/") || it.startsWith("deepseek/")
+                }.thenBy { it },
+            )
+        } else {
+            filtered.sortedWith(
                 compareByDescending<String> { it.startsWith("gpt-6.3") }
                     .thenByDescending { it.startsWith("gpt-6.2") }
                     .thenByDescending { it.startsWith("gpt-6") }
                     .thenByDescending { it.startsWith("gpt-5") }
                     .thenBy { it },
             )
+        }
     }
 }

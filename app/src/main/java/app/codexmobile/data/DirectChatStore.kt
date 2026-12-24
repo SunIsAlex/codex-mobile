@@ -42,7 +42,7 @@ class DirectChatStore(private val rootDir: File) {
         }
     }
 
-    suspend fun load(conversationId: String): DirectConversation? = withContext(Dispatchers.IO) {
+    suspend fun load(conversationId: String, recoverInterrupted: Boolean = true): DirectConversation? = withContext(Dispatchers.IO) {
         mutex.withLock {
             ensureDirs()
             val f = convFile(conversationId)
@@ -50,6 +50,8 @@ class DirectChatStore(private val rootDir: File) {
             val raw = runCatching {
                 codexJson.decodeFromString<DirectConversation>(f.readText())
             }.getOrNull() ?: return@withLock null
+
+            if (!recoverInterrupted) return@withLock raw
 
             // Recover stale STREAMING messages after process death as INTERRUPTED
             var recovered = false

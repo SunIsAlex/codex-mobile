@@ -5,23 +5,30 @@ import app.codexmobile.data.CodexParser.long
 import app.codexmobile.data.CodexParser.obj
 import app.codexmobile.data.CodexParser.str
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import java.io.IOException
 import java.util.Base64
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.coroutineContext
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 data class DirectHistoryImage(
     val mimeType: String,
@@ -42,7 +49,11 @@ data class DirectRequest(
     val systemPrompt: String = "",
     val reasoningEffort: String? = null,
     val includeReasoningSummary: Boolean = false,
-)
+    val provider: DirectProvider = DirectProvider.OPENAI,
+) {
+    val usesChatCompletions: Boolean
+        get() = provider == DirectProvider.OPENROUTER || baseUrl.contains("openrouter.ai", ignoreCase = true)
+}
 
 sealed class DirectEvent {
     data class TextDelta(val delta: String) : DirectEvent()
@@ -54,7 +65,11 @@ sealed class DirectEvent {
 
 interface DirectChatClient {
     fun stream(request: DirectRequest): Flow<DirectEvent>
-    suspend fun fetchModels(baseUrl: String, apiKey: String): Result<List<String>>
+    suspend fun fetchModels(
+        baseUrl: String,
+        apiKey: String,
+        provider: DirectProvider = DirectProvider.OPENAI,
+    ): Result<List<String>>
 }
 
 class OkHttpDirectChatClient(
@@ -68,40 +83,70 @@ class OkHttpDirectChatClient(
         .build(),
 ) : DirectChatClient {
 
-    override fun stream(request: DirectRequest): Flow<DirectEvent> = callbackFlow {
-        val url = "${request.baseUrl.trimEnd('/')}/responses"
-        val bodyJson = buildRequestPayload(request).toString()
-        val httpReq = Request.Builder()
+    override fun stream(request: DirectRequest): Flow<DirectEvent> = flow {
+        val isChatCompletions = request.usesChatCompletions
+        val endpoint = if (isChatCompletions) "chat/completions" else "responses"
+        val url = "${request.baseUrl.trimEnd('/')}/$endpoint"
+        val bodyJson = if (isChatCompletions) {
+            buildChatCompletionsPayload(request).toString()
+        } else {
+            buildRequestPayload(request).toString()
+        }
+
+        val reqBuilder = Request.Builder()
             .url(url)
             .header("Authorization", "Bearer ${request.apiKey.trim()}")
             .header("Content-Type", "application/json")
             .header("Accept", "text/event-stream")
             .post(bodyJson.toRequestBody(JSON_MEDIA))
-            .build()
+        if (isChatCompletions) {
+            reqBuilder.header("HTTP-Referer", OPENROUTER_REFERER)
+            reqBuilder.header("X-Title", OPENROUTER_TITLE)
+        }
 
-        val call = httpClient.newCall(httpReq)
+        val call = httpClient.newCall(reqBuilder.build())
+        val cancelHandle = coroutineContext[Job]?.invokeOnCompletion {
+            call.cancel()
+        }
         try {
-            call.execute().use { resp ->
+            val response = suspendCancellableCoroutine<Response> { cont ->
+                cont.invokeOnCancellation { call.cancel() }
+                call.enqueue(object : Callback {
+                    override fun onFailure(call: Call, e: IOException) {
+                        if (cont.isActive) cont.resumeWithException(e)
+                    }
+
+                    override fun onResponse(call: Call, response: Response) {
+                        if (cont.isActive) {
+                            cont.resume(response)
+                        } else {
+                            response.close()
+                        }
+                    }
+                })
+            }
+
+            response.use { resp ->
                 if (!resp.isSuccessful) {
                     val errBody = runCatching { resp.body?.string().orEmpty() }.getOrDefault("")
                     val errMsg = extractApiErrorMessage(resp.code, errBody)
-                    trySend(DirectEvent.Failed(errMsg))
-                    close()
-                    return@callbackFlow
+                    emit(DirectEvent.Failed(errMsg))
+                    return@flow
                 }
 
                 val source = resp.body?.source()
                 if (source == null) {
-                    trySend(DirectEvent.Failed("Empty response stream"))
-                    close()
-                    return@callbackFlow
+                    emit(DirectEvent.Failed("Empty response stream"))
+                    return@flow
                 }
 
                 var currentEvent: String? = null
                 val dataLines = mutableListOf<String>()
                 var sawTerminal = false
+                var latestUsage: DirectUsage? = null
+                var sawDone = false
 
-                fun dispatchFrame() {
+                suspend fun dispatchFrame() {
                     if (dataLines.isEmpty()) {
                         currentEvent = null
                         return
@@ -110,14 +155,42 @@ class OkHttpDirectChatClient(
                     dataLines.clear()
                     val evName = currentEvent
                     currentEvent = null
-                    if (payload.isEmpty() || payload == "[DONE]") return
-
-                    val parsed = parseSsePayload(evName, payload)
-                    if (parsed != null) {
-                        if (parsed is DirectEvent.Completed || parsed is DirectEvent.Incomplete || parsed is DirectEvent.Failed) {
+                    if (payload.isEmpty()) return
+                    if (payload == "[DONE]") {
+                        sawDone = true
+                        if (isChatCompletions && !sawTerminal) {
                             sawTerminal = true
+                            emit(DirectEvent.Completed(latestUsage))
                         }
-                        trySend(parsed)
+                        return
+                    }
+
+                    if (isChatCompletions) {
+                        val events = parseChatCompletionsChunk(payload)
+                        for (ev in events) {
+                            when (ev) {
+                                is DirectEvent.Completed -> {
+                                    if (ev.usage != null) latestUsage = ev.usage
+                                }
+                                is DirectEvent.Incomplete -> {
+                                    sawTerminal = true
+                                    emit(ev.copy(usage = ev.usage ?: latestUsage))
+                                }
+                                is DirectEvent.Failed -> {
+                                    sawTerminal = true
+                                    emit(ev)
+                                }
+                                else -> emit(ev)
+                            }
+                        }
+                    } else {
+                        val parsed = parseSsePayload(evName, payload)
+                        if (parsed != null) {
+                            if (parsed is DirectEvent.Completed || parsed is DirectEvent.Incomplete || parsed is DirectEvent.Failed) {
+                                sawTerminal = true
+                            }
+                            emit(parsed)
+                        }
                     }
                 }
 
@@ -134,52 +207,63 @@ class OkHttpDirectChatClient(
                 dispatchFrame()
 
                 if (!sawTerminal && !call.isCanceled()) {
-                    trySend(DirectEvent.Incomplete("Stream ended unexpectedly", null))
+                    if (isChatCompletions && sawDone) {
+                        emit(DirectEvent.Completed(latestUsage))
+                    } else {
+                        emit(DirectEvent.Incomplete("Stream ended unexpectedly", latestUsage))
+                    }
                 }
             }
         } catch (t: Throwable) {
+            if (t is kotlinx.coroutines.CancellationException) throw t
             if (!call.isCanceled()) {
                 val msg = when (t) {
                     is IOException -> t.message ?: "Network error"
                     else -> t.message ?: t.javaClass.simpleName
                 }
-                trySend(DirectEvent.Failed(msg))
+                emit(DirectEvent.Failed(msg))
             }
         } finally {
-            close()
-        }
-
-        awaitClose {
+            cancelHandle?.dispose()
             call.cancel()
         }
     }.flowOn(Dispatchers.IO)
 
-    override suspend fun fetchModels(baseUrl: String, apiKey: String): Result<List<String>> =
-        withContext(Dispatchers.IO) {
-            runCatching {
-                val url = "${baseUrl.trimEnd('/')}/models"
-                val req = Request.Builder()
-                    .url(url)
-                    .header("Authorization", "Bearer ${apiKey.trim()}")
-                    .get()
-                    .build()
-                httpClient.newCall(req).execute().use { resp ->
-                    val raw = resp.body?.string().orEmpty()
-                    if (!resp.isSuccessful) {
-                        throw IOException(extractApiErrorMessage(resp.code, raw))
-                    }
-                    val obj = codexJson.parseToJsonElement(raw).jsonObject
-                    val ids = obj.arr("data")?.mapNotNull { el ->
-                        (el as? JsonObject)?.str("id")
-                    }.orEmpty()
-                    DirectModelCatalog.filterChatModels(ids)
+    override suspend fun fetchModels(
+        baseUrl: String,
+        apiKey: String,
+        provider: DirectProvider,
+    ): Result<List<String>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val url = "${baseUrl.trimEnd('/')}/models"
+            val builder = Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer ${apiKey.trim()}")
+                .get()
+            if (provider == DirectProvider.OPENROUTER || baseUrl.contains("openrouter.ai", ignoreCase = true)) {
+                builder.header("HTTP-Referer", OPENROUTER_REFERER)
+                builder.header("X-Title", OPENROUTER_TITLE)
+            }
+            httpClient.newCall(builder.build()).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    throw IOException(extractApiErrorMessage(resp.code, raw))
                 }
+                val obj = codexJson.parseToJsonElement(raw).jsonObject
+                val ids = obj.arr("data")?.mapNotNull { el ->
+                    (el as? JsonObject)?.str("id")
+                }.orEmpty()
+                DirectModelCatalog.filterChatModels(ids, provider)
             }
         }
+    }
 
     companion object {
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+        private const val OPENROUTER_REFERER = "https://github.com/SunIsAlex/codex-mobile"
+        private const val OPENROUTER_TITLE = "Codex Mobile"
 
+        /** Builds an OpenAI `/v1/responses` streaming request payload. */
         fun buildRequestPayload(request: DirectRequest): JsonObject {
             val caps = DirectModelCatalog.capabilitiesFor(request.model)
             return buildJsonObject {
@@ -243,6 +327,120 @@ class OkHttpDirectChatClient(
                     })
                 }
             }
+        }
+
+        /** Builds an OpenRouter / Chat Completions `/v1/chat/completions` streaming request payload. */
+        fun buildChatCompletionsPayload(request: DirectRequest): JsonObject {
+            val caps = DirectModelCatalog.capabilitiesFor(request.model)
+            return buildJsonObject {
+                put("model", request.model)
+                put("stream", true)
+                put("stream_options", buildJsonObject {
+                    put("include_usage", true)
+                })
+
+                put("messages", buildJsonArray {
+                    if (request.systemPrompt.isNotBlank()) {
+                        add(buildJsonObject {
+                            put("role", "system")
+                            put("content", request.systemPrompt.trim())
+                        })
+                    }
+                    for (turn in request.history) {
+                        if (turn.role == "assistant") {
+                            add(buildJsonObject {
+                                put("role", "assistant")
+                                put("content", turn.text)
+                            })
+                        } else {
+                            val hasImages = caps.supportsVision && turn.images.isNotEmpty()
+                            if (!hasImages) {
+                                add(buildJsonObject {
+                                    put("role", "user")
+                                    put("content", turn.text)
+                                })
+                            } else {
+                                add(buildJsonObject {
+                                    put("role", "user")
+                                    put("content", buildJsonArray {
+                                        if (turn.text.isNotBlank()) {
+                                            add(buildJsonObject {
+                                                put("type", "text")
+                                                put("text", turn.text)
+                                            })
+                                        }
+                                        for (img in turn.images) {
+                                            val b64 = Base64.getEncoder().encodeToString(img.bytes)
+                                            add(buildJsonObject {
+                                                put("type", "image_url")
+                                                put("image_url", buildJsonObject {
+                                                    put("url", "data:${img.mimeType};base64,$b64")
+                                                })
+                                            })
+                                        }
+                                    })
+                                })
+                            }
+                        }
+                    }
+                })
+
+                val eff = request.reasoningEffort?.trim()?.lowercase()?.takeIf {
+                    it.isNotEmpty() && it != "default" && it != "none"
+                }
+                if (caps.supportsReasoning && eff != null) {
+                    put("reasoning", buildJsonObject {
+                        put("effort", eff)
+                        if (!request.includeReasoningSummary) {
+                            put("exclude", true)
+                        }
+                    })
+                }
+            }
+        }
+
+        /** Parses an OpenRouter / Chat Completions SSE chunk into zero or more [DirectEvent]s. */
+        fun parseChatCompletionsChunk(payload: String): List<DirectEvent> {
+            val obj = runCatching { codexJson.parseToJsonElement(payload) as? JsonObject }.getOrNull() ?: return emptyList()
+            val errObj = obj.obj("error")
+            if (errObj != null) {
+                val msg = errObj.str("message") ?: "OpenRouter stream error"
+                return listOf(DirectEvent.Failed(msg))
+            }
+
+            val out = mutableListOf<DirectEvent>()
+            val choice = obj.arr("choices")?.firstOrNull() as? JsonObject
+            val delta = choice?.obj("delta")
+            if (delta != null) {
+                val reasoning = delta.str("reasoning") ?: delta.str("reasoning_content")
+                if (!reasoning.isNullOrEmpty()) {
+                    out += DirectEvent.ReasoningDelta(reasoning)
+                }
+                val content = delta.str("content")
+                if (!content.isNullOrEmpty()) {
+                    out += DirectEvent.TextDelta(content)
+                }
+            }
+            val usageObj = obj.obj("usage")
+            if (usageObj != null) {
+                out += DirectEvent.Completed(parseChatCompletionsUsage(usageObj))
+            }
+            val finishReason = choice?.str("finish_reason")
+            if (finishReason == "length" || finishReason == "content_filter") {
+                out += DirectEvent.Incomplete(finishReason, usageObj?.let { parseChatCompletionsUsage(it) })
+            }
+            return out
+        }
+
+        fun parseChatCompletionsUsage(u: JsonObject): DirectUsage {
+            val promptDetails = u.obj("prompt_tokens_details")
+            val compDetails = u.obj("completion_tokens_details")
+            return DirectUsage(
+                input = u.long("prompt_tokens") ?: u.long("input_tokens") ?: 0L,
+                cached = promptDetails?.long("cached_tokens") ?: 0L,
+                output = u.long("completion_tokens") ?: u.long("output_tokens") ?: 0L,
+                reasoning = compDetails?.long("reasoning_tokens") ?: 0L,
+            )
         }
 
         fun parseSsePayload(eventName: String?, payload: String): DirectEvent? {
